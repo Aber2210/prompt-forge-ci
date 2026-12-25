@@ -6,10 +6,12 @@
  *     载荷 / 上游状态解析 / 错误脱敏 / MIME 魔数 / 计费提取 / 配置默认值 / Provider 预设）；
  *   - 端到端：本进程起 mock OpenAI 兼容 /videos 上游 HTTP server，in-process 创建真实桥接
  *     （createCloudVideoServer + 随机端口 0），通过真实 HTTP/fetch 覆盖：
- *     鉴权 401、Origin/CORS、/health、提交 pending、幂等（顺序/并发/错误）、轮询 pending→done、
- *     资产下载与 MIME、立即 done、超限、上游失败脱敏、上游 429/5xx/4xx 映射、非法响应、
- *     body 413 / 非法 JSON / 校验 400、404/405、超时、客户端取消、并发/任务数上限与 LRU 淘汰、
- *     TTL 过期、CLI --check 与缺少 API key 启动失败。
+ *     鉴权 401、Origin/CORS、/health、提交 pending（含同源 cancelUrl）、幂等（顺序/并发/错误）、
+ *     轮询 pending→done、资产下载与 MIME、立即 done、超限、上游失败脱敏、上游 429/5xx/4xx 映射、
+ *     非法响应、body 413 / 非法 JSON / 校验 400、404/405、超时、客户端取消、
+ *     取消端点（POST /promptforge/jobs/:jobId/cancel → 上游 DELETE /videos/:id、幂等、done/error 不删资产、
+ *     上游 404/5xx/4xx 映射与脱敏、鉴权/Origin/405/404、maxPending 释放与 maxJobs 淘汰）、
+ *     并发/任务数上限与 LRU 淘汰、TTL 过期、CLI --check 与缺少 API key 启动失败。
  *
  * 用法：node --experimental-strip-types scripts/check-cloud-video.mjs
  */
@@ -489,7 +491,7 @@ check(
 
 /* ---------------- 端到端 ---------------- */
 
-const mockState = { posts: [], jobs: new Map(), downloads: [], polls: 0, nextId: 1, aborted: 0 }
+const mockState = { posts: [], jobs: new Map(), downloads: [], deletes: [], polls: 0, nextId: 1, aborted: 0 }
 let mock
 let mockBase = ''
 let bridge
@@ -548,7 +550,14 @@ function startMock() {
       const id = `vid_${mockState.nextId++}`
       call.id = id
       const content = prompt.includes('WEBM') ? WEBM_BYTES : prompt.includes('BIG') ? BIG_BYTES : MP4_BYTES
-      const entry = { id, prompt, status: 'queued', content, cost: undefined, error: '' }
+      const cancelMode = prompt.includes('CANCEL_500')
+        ? 'fail500'
+        : prompt.includes('CANCEL_400')
+          ? 'fail400'
+          : prompt.includes('CANCEL_404')
+            ? 'notfound'
+            : ''
+      const entry = { id, prompt, status: 'queued', content, cost: undefined, error: '', cancelMode }
       if (prompt.includes('DONE_NOW')) {
         entry.status = 'completed'
         entry.cost = 0.1
@@ -577,6 +586,27 @@ function startMock() {
     }
 
     const statusMatch = url.pathname.match(/^\/v1\/videos\/([^/]+)$/)
+    if (statusMatch && req.method === 'DELETE') {
+      const id = decodeURIComponent(statusMatch[1])
+      const job = mockState.jobs.get(id)
+      mockState.deletes.push({ id, auth: req.headers.authorization || '' })
+      if (job?.cancelMode === 'fail500') {
+        return send(500, {
+          error: { message: `cancel exploded key=${API_KEY} Authorization: Bearer ${API_KEY}` },
+        })
+      }
+      if (job?.cancelMode === 'fail400') {
+        return send(400, { error: { message: `cancel unsupported key=${API_KEY}` } })
+      }
+      if (job?.cancelMode === 'notfound') {
+        mockState.jobs.delete(id)
+        return send(404, { error: { message: 'video not found' } })
+      }
+      if (job) job.status = 'canceled'
+      res.writeHead(204)
+      res.end()
+      return
+    }
     if (statusMatch && req.method === 'GET') {
       const id = decodeURIComponent(statusMatch[1])
       const job = mockState.jobs.get(id)
@@ -680,6 +710,18 @@ async function getJson(url, opts = {}) {
   return parseRes(res)
 }
 
+async function postCancel(url, opts = {}) {
+  const res = await jsonFetch(url, {
+    method: 'POST',
+    token: opts.token === undefined ? TOKEN : opts.token,
+    origin: opts.origin,
+    headers: opts.headers,
+    body: opts.body,
+    signal: opts.signal || AbortSignal.timeout(8000),
+  })
+  return parseRes(res)
+}
+
 async function waitFor(predicate, timeoutMs = 1500) {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
@@ -708,6 +750,8 @@ async function main() {
     assert.equal(jobNone.status, 401)
     const assetNone = await getJson(`${bridgeBase}/promptforge/assets/nope`, { token: null })
     assert.equal(assetNone.status, 401)
+    const cancelNone = await postCancel(`${bridgeBase}/promptforge/jobs/nope/cancel`, { token: null })
+    assert.equal(cancelNone.status, 401)
     assert.equal(mockState.posts.length, 0, '未鉴权请求不得到达上游')
   })
 
@@ -725,6 +769,12 @@ async function main() {
     })
     assert.equal(evilPost.status, 403)
     assert.equal(evilPost.body.ok, false)
+
+    const evilCancel = await postCancel(`${bridgeBase}/promptforge/jobs/nope/cancel`, {
+      origin: 'http://evil.example.com',
+    })
+    assert.equal(evilCancel.status, 403)
+    assert.equal(evilCancel.body.ok, false)
 
     const localPre = await fetch(`${bridgeBase}/promptforge/generate`, {
       method: 'OPTIONS',
@@ -776,6 +826,7 @@ async function main() {
         r.body.pending.statusUrl,
         new RegExp(`^http://127\\.0\\.0\\.1:${bridgePort}/promptforge/jobs/[a-zA-Z0-9-]+$`),
       )
+      assert.equal(r.body.pending.cancelUrl, `${r.body.pending.statusUrl}/cancel`)
       assert.equal(r.body.pending.pollMs, 200)
       assert.ok(!r.text.includes(API_KEY) && !r.text.includes(TOKEN))
       assert.equal(mockState.posts.length, before + 1)
@@ -822,6 +873,7 @@ async function main() {
     const r1 = await getJson(jobA.statusUrl)
     assert.equal(r1.status, 200, r1.text)
     assert.equal(r1.body.pending.statusUrl, jobA.statusUrl)
+    assert.equal(r1.body.pending.cancelUrl, `${jobA.statusUrl}/cancel`)
     assert.equal(r1.body.pending.pollMs, 200)
     assert.ok(mockState.polls > pollBefore)
 
@@ -1122,6 +1174,220 @@ async function main() {
     const health = await getJson(`${bridgeBase}/health`)
     assert.equal(health.status, 200)
     assert.equal(health.body.ok, true)
+  })
+
+  /* ---- 取消端点（C2 Phase 3 契约扩展 cancelUrl） ---- */
+  await runCheck(
+    '取消：POST cancel 带 Bearer → 上游 DELETE /videos/:id；job 标已取消、状态查询/幂等回放确定结果、重复取消幂等',
+    async () => {
+      const r = await postGenerate(
+        bridgeBase,
+        makeReq({ requestId: 'run_cancel_job', shot: { prompt: 'cancel pending job' } }),
+        { key: 'run_cancel_job' },
+      )
+      assert.equal(r.status, 200, r.text)
+      const statusUrl = r.body.pending.statusUrl
+      const cancelUrl = r.body.pending.cancelUrl
+      assert.equal(cancelUrl, `${statusUrl}/cancel`)
+      const jobId = statusUrl.split('/').pop()
+      const upstreamId = mockState.posts.at(-1).id
+      const delBefore = mockState.deletes.length
+      const canceled = await postCancel(cancelUrl, { origin: 'http://localhost:5173' })
+      assert.equal(canceled.status, 200, canceled.text)
+      assert.deepEqual(canceled.body, { ok: true, canceled: true })
+      assert.equal(mockState.deletes.length, delBefore + 1)
+      assert.equal(mockState.deletes.at(-1).id, upstreamId)
+      assert.equal(mockState.deletes.at(-1).auth, `Bearer ${API_KEY}`)
+      assert.ok(!canceled.text.includes(API_KEY) && !canceled.text.includes(TOKEN))
+
+      const status = await getJson(statusUrl)
+      assert.equal(status.status, 200, status.text)
+      assert.equal(status.body.ok, false)
+      assert.equal(status.body.error, '任务已取消')
+      const pollsBefore = mockState.polls
+      const statusAgain = await getJson(statusUrl)
+      assert.equal(statusAgain.status, 200)
+      assert.equal(statusAgain.body.error, '任务已取消')
+      assert.equal(mockState.polls, pollsBefore, '已取消 job 不应再轮询上游')
+
+      const again = await postCancel(cancelUrl)
+      assert.equal(again.status, 200, again.text)
+      assert.deepEqual(again.body, { ok: true, canceled: true })
+      assert.equal(mockState.deletes.length, delBefore + 1, '重复取消不应再次调用上游 DELETE')
+
+      // 幂等回放：相同 Idempotency-Key 返回已取消结果，不重新提交上游
+      const postsBefore = mockState.posts.length
+      const replay = await postGenerate(
+        bridgeBase,
+        makeReq({ requestId: 'run_cancel_job', shot: { prompt: 'cancel pending job' } }),
+        { key: 'run_cancel_job' },
+      )
+      assert.equal(replay.status, 200, replay.text)
+      assert.equal(replay.body.ok, false)
+      assert.equal(replay.body.error, '任务已取消')
+      assert.equal(replay.headers.get('x-idempotent-replay'), '1')
+      assert.equal(mockState.posts.length, postsBefore)
+
+      const asset = await getJson(`${bridgeBase}/promptforge/assets/${jobId}`)
+      assert.equal(asset.status, 404, '已取消 job 不应有资产')
+    },
+  )
+
+  await runCheck('取消后释放 pending 名额（maxPending=1 可继续提交）；已取消 job 在 maxJobs 满时被淘汰', async () => {
+    const small = await startExtraBridge({ maxPending: 1, maxJobs: 1, jobTtlMs: 60_000 })
+    const r1 = await postGenerate(small.base, makeReq({ requestId: 'cancel_slot_1', shot: { prompt: 'slot job 1' } }), {
+      key: 'cancel_slot_1',
+    })
+    assert.equal(r1.status, 200, r1.text)
+    const full = await postGenerate(
+      small.base,
+      makeReq({ requestId: 'cancel_slot_2', shot: { prompt: 'slot job 2' } }),
+      {
+        key: 'cancel_slot_2',
+      },
+    )
+    assert.equal(full.status, 429, full.text)
+    assert.match(full.body.error, /已满/)
+
+    const c = await postCancel(r1.body.pending.cancelUrl)
+    assert.equal(c.status, 200, c.text)
+    assert.deepEqual(c.body, { ok: true, canceled: true })
+
+    const r2 = await postGenerate(small.base, makeReq({ requestId: 'cancel_slot_2', shot: { prompt: 'slot job 2' } }), {
+      key: 'cancel_slot_2',
+    })
+    assert.equal(r2.status, 200, r2.text)
+    assert.ok(r2.body.pending && r2.body.pending.statusUrl)
+    const oldStatus = await getJson(r1.body.pending.statusUrl)
+    assert.equal(oldStatus.status, 404, '已取消旧 job 应被 maxJobs 淘汰')
+  })
+
+  await runCheck(
+    '已 done / error job 取消：不调上游 DELETE、保留资产；分别返回 completed(error) 与 canceled:false',
+    async () => {
+      const r = await postGenerate(
+        bridgeBase,
+        makeReq({ requestId: 'cancel_done_now', shot: { prompt: 'DONE_NOW cancel done' } }),
+        { key: 'cancel_done_now' },
+      )
+      assert.equal(r.status, 200, r.text)
+      assert.equal(r.body.kind, 'asset')
+      const assetUrl = r.body.asset.url
+      const jobId = assetUrl.split('/').pop()
+      const cancelUrl = `${bridgeBase}/promptforge/jobs/${jobId}/cancel`
+      const delBefore = mockState.deletes.length
+      const c = await postCancel(cancelUrl)
+      assert.equal(c.status, 200, c.text)
+      assert.deepEqual(c.body, { ok: true, canceled: false, status: 'completed' })
+      assert.equal(mockState.deletes.length, delBefore, '已完成 job 取消不调用上游 DELETE')
+      const assetRes = await jsonFetch(assetUrl)
+      assert.equal(assetRes.status, 200)
+      assert.ok(Buffer.from(await assetRes.arrayBuffer()).equals(MP4_BYTES), 'done job 取消后资产仍可下载')
+
+      const errRun = await postGenerate(
+        bridgeBase,
+        makeReq({ requestId: 'cancel_after_fail', shot: { prompt: 'fail later cancel' } }),
+        { key: 'cancel_after_fail' },
+      )
+      assert.equal(errRun.status, 200, errRun.text)
+      const mockErrJob = mockState.jobs.get(mockState.posts.at(-1).id)
+      mockErrJob.status = 'failed'
+      await sleep(150)
+      const failedPoll = await getJson(errRun.body.pending.statusUrl)
+      assert.equal(failedPoll.status, 200, failedPoll.text)
+      assert.equal(failedPoll.body.ok, false)
+      const delBeforeErr = mockState.deletes.length
+      const cancelErr = await postCancel(errRun.body.pending.cancelUrl)
+      assert.equal(cancelErr.status, 200, cancelErr.text)
+      assert.deepEqual(cancelErr.body, { ok: true, canceled: false, status: 'error' })
+      assert.equal(mockState.deletes.length, delBeforeErr, 'error job 取消不调用上游 DELETE')
+    },
+  )
+
+  await runCheck('取消端点鉴权/路由：无令牌/错误令牌 401、恶意 Origin 403、非 POST 405、未知 job 404', async () => {
+    const noToken = await postCancel(`${bridgeBase}/promptforge/jobs/nope/cancel`, { token: null })
+    assert.equal(noToken.status, 401)
+    const wrongToken = await postCancel(`${bridgeBase}/promptforge/jobs/nope/cancel`, { token: 'wrong-token' })
+    assert.equal(wrongToken.status, 401)
+    const evil = await postCancel(`${bridgeBase}/promptforge/jobs/nope/cancel`, {
+      origin: 'http://evil.example.com',
+    })
+    assert.equal(evil.status, 403)
+    const getMethod = await getJson(`${bridgeBase}/promptforge/jobs/nope/cancel`)
+    assert.equal(getMethod.status, 405)
+    assert.equal(getMethod.headers.get('allow'), 'POST')
+    const delBefore = mockState.deletes.length
+    const unknown = await postCancel(`${bridgeBase}/promptforge/jobs/does-not-exist/cancel`)
+    assert.equal(unknown.status, 404)
+    assert.equal(unknown.body.ok, false)
+    assert.match(unknown.body.error, /不存在|过期/)
+    assert.equal(mockState.deletes.length, delBefore, '未知 job 取消不应调用上游 DELETE')
+  })
+
+  await runCheck('上游取消失败：5xx→502、4xx→400 且错误脱敏；job 保持 pending 可重试取消', async () => {
+    const r500 = await postGenerate(
+      bridgeBase,
+      makeReq({ requestId: 'cancel_fail500', shot: { prompt: 'CANCEL_500 clip' } }),
+      { key: 'cancel_fail500' },
+    )
+    assert.equal(r500.status, 200, r500.text)
+    const mockJob500 = mockState.jobs.get(mockState.posts.at(-1).id)
+    const delBefore = mockState.deletes.length
+    const c500 = await postCancel(r500.body.pending.cancelUrl)
+    assert.equal(c500.status, 502, c500.text)
+    assert.equal(c500.body.ok, false)
+    assert.match(c500.body.error, /取消上游视频任务失败/)
+    assert.match(c500.body.error, /上游视频接口返回 500/)
+    assert.ok(c500.body.error.includes('***'))
+    assert.ok(!c500.text.includes(API_KEY), '取消失败响应不得泄漏 API key')
+    assert.ok(!c500.text.includes(`Bearer ${API_KEY}`), '取消失败响应不得泄漏 Authorization')
+    assert.equal(mockState.deletes.length, delBefore + 1)
+    assert.equal(mockState.deletes.at(-1).auth, `Bearer ${API_KEY}`)
+
+    const stillPending = await getJson(r500.body.pending.statusUrl)
+    assert.equal(stillPending.status, 200, stillPending.text)
+    assert.ok(stillPending.body.pending, '上游取消失败后 job 应保持 pending')
+    assert.equal(stillPending.body.pending.cancelUrl, r500.body.pending.cancelUrl)
+
+    mockJob500.cancelMode = ''
+    const retry = await postCancel(r500.body.pending.cancelUrl)
+    assert.equal(retry.status, 200, retry.text)
+    assert.deepEqual(retry.body, { ok: true, canceled: true })
+    assert.equal(mockState.deletes.length, delBefore + 2)
+
+    const r400 = await postGenerate(
+      bridgeBase,
+      makeReq({ requestId: 'cancel_fail400', shot: { prompt: 'CANCEL_400 clip' } }),
+      { key: 'cancel_fail400' },
+    )
+    assert.equal(r400.status, 200, r400.text)
+    const c400 = await postCancel(r400.body.pending.cancelUrl)
+    assert.equal(c400.status, 400, c400.text)
+    assert.equal(c400.body.ok, false)
+    assert.match(c400.body.error, /取消上游视频任务失败/)
+    assert.match(c400.body.error, /上游视频接口返回 400/)
+    assert.ok(!c400.text.includes(API_KEY))
+    const status400 = await getJson(r400.body.pending.statusUrl)
+    assert.equal(status400.status, 200)
+    assert.ok(status400.body.pending, '取消 4xx 不应误标已取消')
+  })
+
+  await runCheck('上游取消 404：视为任务已不存在，仍标记 canceled 并返回 {ok:true,canceled:true}', async () => {
+    const r = await postGenerate(
+      bridgeBase,
+      makeReq({ requestId: 'cancel_404', shot: { prompt: 'CANCEL_404 clip' } }),
+      { key: 'cancel_404' },
+    )
+    assert.equal(r.status, 200, r.text)
+    const delBefore = mockState.deletes.length
+    const c = await postCancel(r.body.pending.cancelUrl)
+    assert.equal(c.status, 200, c.text)
+    assert.deepEqual(c.body, { ok: true, canceled: true })
+    assert.equal(mockState.deletes.length, delBefore + 1)
+    const status = await getJson(r.body.pending.statusUrl)
+    assert.equal(status.status, 200)
+    assert.equal(status.body.ok, false)
+    assert.equal(status.body.error, '任务已取消')
   })
 
   /* ---- 上限 / 淘汰 / TTL ---- */

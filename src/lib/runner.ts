@@ -15,6 +15,7 @@ import {
   buildGenerationRequest,
   isRetryableStatus,
   parseGenerationReply,
+  parseRetryAfterMs,
   splitDataUrl,
   type GenerationKind,
   type GenerationReply,
@@ -206,8 +207,70 @@ function authFor(cfg: StudioProvider, url: string): ProviderAuthInit {
   return { headers: { authorization: `Bearer ${cfg.token}` } }
 }
 
-/** 同步响应 + 异步轮询；总时长受 cfg.timeoutMs 约束，外部 signal 可随时取消 */
-async function callProvider(
+/** 取消端点单次请求上限：取消是尽力而为，不能阻塞已取消的流程过久 */
+const CANCEL_TIMEOUT_MS = 5_000
+/** 轮询遇到 429 + 合法 Retry-After 时最多连续重试次数，超过按可重试错误抛出 */
+const MAX_POLL_429_RETRIES = 5
+
+/** 等待指定毫秒；signal 中止时立即以 AbortError 结束（调用方据此区分取消与超时） */
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'))
+  if (ms <= 0) return Promise.resolve()
+  return new Promise((resolve, reject) => {
+    let settled = false
+    const state: { timer?: ReturnType<typeof setTimeout> } = {}
+    const finish = (err?: Error) => {
+      if (settled) return
+      settled = true
+      if (state.timer !== undefined) clearTimeout(state.timer)
+      signal.removeEventListener('abort', onAbort)
+      if (err) reject(err)
+      else resolve()
+    }
+    const onAbort = () => finish(new DOMException('The operation was aborted.', 'AbortError'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    state.timer = setTimeout(() => finish(), ms)
+  })
+}
+
+/**
+ * 尽力通知服务端取消 pending 任务：POST cancelUrl（无请求体，独立短超时，不受已中止的父 signal 影响）。
+ * 失败/非 2xx/超时一律静默忽略（不改变 GenerationCanceledError 结果，也不向日志输出 token）。
+ */
+async function cancelPending(cfg: StudioProvider, cancelUrl: string): Promise<void> {
+  const ctrl = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      ctrl.abort()
+      resolve()
+    }, CANCEL_TIMEOUT_MS)
+  })
+  try {
+    await Promise.race([
+      (async () => {
+        const res = await httpFetch(cancelUrl, {
+          method: 'POST',
+          ...authFor(cfg, cancelUrl),
+          signal: ctrl.signal,
+        })
+        try {
+          await res.body?.cancel?.()
+        } catch {
+          /* 释放响应体失败不影响取消结果 */
+        }
+      })(),
+      timeout,
+    ])
+  } catch {
+    /* 取消失败/超时静默忽略 */
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+/** 同步响应 + 异步轮询；总时长受 cfg.timeoutMs 约束，外部 signal 可随时取消（尽力调用 cancelUrl） */
+export async function callProvider(
   cfg: StudioProvider,
   req: GenerationRequest,
   signal?: AbortSignal,
@@ -215,6 +278,15 @@ async function callProvider(
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), cfg.timeoutMs)
   const onAbort = () => ctrl.abort()
+  let pendingCancelUrl: string | undefined
+  let cancelNotified = false
+  const canceled = async (): Promise<GenerationCanceledError> => {
+    if (!cancelNotified) {
+      cancelNotified = true
+      if (pendingCancelUrl) await cancelPending(cfg, pendingCancelUrl)
+    }
+    return new GenerationCanceledError()
+  }
   if (signal) {
     if (signal.aborted) {
       clearTimeout(timer)
@@ -228,37 +300,65 @@ async function callProvider(
     let reply = await postJson(cfg, req, ctrl.signal)
     const deadline = Date.now() + cfg.timeoutMs
     while (reply.kind === 'pending') {
+      // 记住最近一次 pending 的取消端点（仅 http(s)，已由 parseGenerationReply 校验）
+      pendingCancelUrl = reply.cancelUrl
+      const statusUrl = reply.statusUrl
       if (Date.now() > deadline) throw new Error('生成超时（排队未完成）')
-      await sleep(reply.pollMs)
-      if (signal?.aborted) throw new GenerationCanceledError()
-      const res = await httpFetch(reply.statusUrl, {
-        ...authFor(cfg, reply.statusUrl),
-        signal: ctrl.signal,
-      })
-      let text: string
-      try {
-        text = await readReplyText(res)
-      } catch (e) {
-        throw new GenerationError(e instanceof Error ? e.message : String(e), { retryable: false })
-      }
-      if (!res.ok) {
-        throw new GenerationError(`轮询失败 ${res.status}：${text.slice(0, 300)}`, {
-          retryable: isRetryableStatus(res.status),
-          status: res.status,
+      let waitMs = reply.pollMs
+      let retryAfterCount = 0
+      for (;;) {
+        await sleepAbortable(waitMs, ctrl.signal)
+        if (signal?.aborted) throw new GenerationCanceledError()
+        const res = await httpFetch(statusUrl, {
+          ...authFor(cfg, statusUrl),
+          signal: ctrl.signal,
         })
-      }
-      try {
-        reply = parseGenerationReply(JSON.parse(text))
-      } catch {
-        throw new GenerationError('轮询返回的不是合法 JSON', { retryable: false })
+        let text: string
+        try {
+          text = await readReplyText(res)
+        } catch (e) {
+          throw new GenerationError(e instanceof Error ? e.message : String(e), { retryable: false })
+        }
+        if (res.status === 429) {
+          const retryAfterMs = parseRetryAfterMs(res.headers.get('retry-after'))
+          if (retryAfterMs !== undefined) {
+            retryAfterCount++
+            if (retryAfterCount > MAX_POLL_429_RETRIES) {
+              throw new GenerationError(`轮询失败 429：${text.slice(0, 300)}`, {
+                retryable: true,
+                status: 429,
+              })
+            }
+            if (Date.now() + retryAfterMs > deadline) {
+              throw new GenerationError('轮询 429 重试等待超过总超时（排队未完成）', {
+                retryable: true,
+                status: 429,
+              })
+            }
+            waitMs = retryAfterMs
+            continue
+          }
+        }
+        if (!res.ok) {
+          throw new GenerationError(`轮询失败 ${res.status}：${text.slice(0, 300)}`, {
+            retryable: isRetryableStatus(res.status),
+            status: res.status,
+          })
+        }
+        try {
+          reply = parseGenerationReply(JSON.parse(text))
+        } catch {
+          throw new GenerationError('轮询返回的不是合法 JSON', { retryable: false })
+        }
+        break
       }
     }
+    if (signal?.aborted) throw await canceled()
     return reply
   } catch (e) {
-    if (signal?.aborted) throw new GenerationCanceledError()
-    if (e instanceof GenerationCanceledError) throw e
+    if (signal?.aborted || e instanceof GenerationCanceledError) throw await canceled()
     if (e instanceof GenerationError) throw e
-    if ((e as Error).name === 'AbortError') {
+    if ((e as Error)?.name === 'AbortError') {
       throw new GenerationError(`生成超时（>${Math.round(cfg.timeoutMs / 1000)}s）`, { retryable: true })
     }
     throw new GenerationError(`网络请求失败：${(e as Error).message}`, { retryable: true })

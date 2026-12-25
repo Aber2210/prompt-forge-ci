@@ -74,7 +74,7 @@ export type GenerationReply =
       cost?: number
       providerRunId?: string
     }
-  | { kind: 'pending'; statusUrl: string; pollMs: number }
+  | { kind: 'pending'; statusUrl: string; pollMs: number; cancelUrl?: string }
   | { kind: 'error'; error: string }
 
 const str = (v: unknown, max: number): string => (typeof v === 'string' ? v.slice(0, max) : '')
@@ -163,7 +163,9 @@ export function parseGenerationReply(value: unknown): GenerationReply {
     const statusUrl = httpUrl(p.statusUrl)
     if (!statusUrl) return { kind: 'error', error: 'pending.statusUrl 不是 http(s) 地址' }
     const pollMs = Math.min(60_000, Math.max(200, num(p.pollMs) ?? 2000))
-    return { kind: 'pending', statusUrl, pollMs }
+    // 可选取消端点：只接受 http(s)，缺失/非法忽略为 undefined（不因此拒绝生成）
+    const cancelUrl = httpUrl(p.cancelUrl) ?? undefined
+    return { kind: 'pending', statusUrl, pollMs, cancelUrl }
   }
   const asset = r.asset
   if (asset && typeof asset === 'object' && !Array.isArray(asset)) {
@@ -183,6 +185,37 @@ export function parseGenerationReply(value: unknown): GenerationReply {
     }
   }
   return { kind: 'error', error: '响应缺少 asset 或 pending' }
+}
+
+/** Retry-After 解析上限：单次等待不超过 60 秒（避免服务端/异常头导致长时间挂起） */
+const MAX_RETRY_AFTER_MS = 60_000
+
+/**
+ * 解析 HTTP `Retry-After` 响应头为毫秒等待时长：
+ *   - 非负整数秒（如 `2`）→ 秒 × 1000；
+ *   - HTTP-date（如 `Wed, 21 Oct 2015 07:28:00 GMT`）→ 与当前时间差（过去时间按 0）；
+ *   - 缺失/非法 → undefined；
+ *   - 结果夹紧到 [0, 60_000]。
+ */
+export function parseRetryAfterMs(
+  headerValue: string | null | undefined,
+  now: number = Date.now(),
+): number | undefined {
+  if (typeof headerValue !== 'string') return undefined
+  const raw = headerValue.trim()
+  if (!raw) return undefined
+  if (/^\d+$/.test(raw)) {
+    const ms = Number(raw) * 1000
+    if (!Number.isFinite(ms)) return undefined
+    return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, ms))
+  }
+  // 以数字/符号开头的非整数秒串（如 "-1"、"2.5"）不是合法 HTTP-date，避免被 Date.parse 误当成年份
+  if (/^[+-]?\d/.test(raw)) return undefined
+  const at = Date.parse(raw)
+  if (!Number.isFinite(at)) return undefined
+  const delta = at - now
+  if (!Number.isFinite(delta)) return undefined
+  return Math.min(MAX_RETRY_AFTER_MS, Math.max(0, delta))
 }
 
 /** 设置里的生成服务配置：只允许 http(s)，超时收敛到 10 秒–10 分钟 */

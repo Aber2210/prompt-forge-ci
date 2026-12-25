@@ -4,11 +4,15 @@
  * 职责单一：把 `prompt-forge-generation-request`（仅 kind=clip）翻译成
  * OpenAI 兼容 `POST {PF_CLOUD_VIDEO_BASE_URL}/videos` 异步任务：
  *   - 提交：POST {base}/videos，上游返回 pending → 本桥接创建内存 job 并返回
- *     `{ pending: { statusUrl: '<本桥接>/promptforge/jobs/<jobId>', pollMs } }`；
+ *     `{ pending: { statusUrl: '<本桥接>/promptforge/jobs/<jobId>',
+ *       cancelUrl: '<本桥接>/promptforge/jobs/<jobId>/cancel', pollMs } }`；
  *     上游已 done → 立即下载内容并返回 `{ ok:true, kind:'asset', asset:{ url, mime }, providerRunId, cost? }`。
  *   - 轮询：GET /promptforge/jobs/:jobId → 按需 GET {base}/videos/{id}；
  *     pending → `{ pending: ... }`；done → 下载 GET {base}/videos/{id}/content 并缓存在内存，
  *     返回 asset.url 指向 `GET /promptforge/assets/:jobId`；上游失败 → 200 `{ ok:false, error }`。
+ *   - 取消：POST /promptforge/jobs/:jobId/cancel（Bearer + Origin）→ 尽力 `DELETE {base}/videos/{id}`；
+ *     上游 2xx/404 视为成功并标记 job canceled（释放 pending 名额、不保留视频字节）；
+ *     上游 5xx/超时/网络失败返回 502/504 且 job 仍为 pending 可重试。
  *   - 资产：GET /promptforge/assets/:jobId 返回内存中的视频字节（不落盘、不暴露内部路径）。
  *
  * 安全模型与 cloud-images / ComfyUI 桥接同口径：
@@ -299,11 +303,11 @@ export function createCloudVideoServer(overrides = {}) {
     }
   }
 
-  /** 淘汰最旧的已完成/失败 job（释放内存与幂等映射）；成功淘汰返回 true */
+  /** 淘汰最旧的已完成/失败/已取消 job（释放内存与幂等映射）；成功淘汰返回 true */
   function evictOldestDone() {
     let oldest = null
     for (const job of jobs.values()) {
-      if (job.status !== 'done' && job.status !== 'error') continue
+      if (job.status !== 'done' && job.status !== 'error' && job.status !== 'canceled') continue
       if (!oldest || job.updatedAt < oldest.updatedAt) oldest = job
     }
     if (!oldest) return false
@@ -318,7 +322,10 @@ export function createCloudVideoServer(overrides = {}) {
   }
 
   const jobStatusUrl = (job) => `${bridgeOrigin()}/promptforge/jobs/${encodeURIComponent(job.id)}`
-  const pendingBody = (job) => ({ pending: { statusUrl: jobStatusUrl(job), pollMs: config.pollMs } })
+  const jobCancelUrl = (job) => `${jobStatusUrl(job)}/cancel`
+  const pendingBody = (job) => ({
+    pending: { statusUrl: jobStatusUrl(job), cancelUrl: jobCancelUrl(job), pollMs: config.pollMs },
+  })
 
   function assetBody(job) {
     const body = {
@@ -479,6 +486,7 @@ export function createCloudVideoServer(overrides = {}) {
    */
   async function pollJob(job, clientSignal) {
     if (job.status === 'done') return { status: 200, body: assetBody(job) }
+    if (job.status === 'canceled') return { status: 200, body: { ok: false, error: '任务已取消' } }
     if (job.status === 'error') return { status: 200, body: { ok: false, error: job.error } }
 
     const now = Date.now()
@@ -692,8 +700,85 @@ export function createCloudVideoServer(overrides = {}) {
 
   function replayExisting(job) {
     if (job.status === 'done') return { status: 200, body: assetBody(job) }
+    if (job.status === 'canceled') return { status: 200, body: { ok: false, error: '任务已取消' } }
     if (job.status === 'error') return { status: job.errorStatus || 502, body: { ok: false, error: job.error } }
     return { status: 200, body: pendingBody(job) }
+  }
+
+  /**
+   * 调用上游取消接口 `DELETE {base}/videos/{id}`（带上游 Bearer）：
+   *   - 2xx 或 404（上游任务已不存在）→ { kind:'ok' }；
+   *   - 客户端断开 → { kind:'aborted' }；
+   *   - 网络/超时/非 2xx → { kind:'error', status, error }（错误文本脱敏，不改变 job 状态）。
+   */
+  async function cancelUpstream(job, clientSignal) {
+    const { timeoutSignal, signal } = requestSignal(clientSignal)
+    const aborted = () => ({ kind: 'aborted' })
+    const timedOut = () => ({ kind: 'error', status: 504, error: timeoutMessage('上游取消接口') })
+
+    let res
+    try {
+      res = await fetch(videoStatusUrl(config.baseUrl, job.upstreamId), {
+        method: 'DELETE',
+        headers: { authorization: `Bearer ${config.apiKey}`, accept: 'application/json' },
+        redirect: 'error',
+        signal,
+      })
+    } catch (e) {
+      if (clientSignal?.aborted) return aborted()
+      if (timeoutSignal.aborted) return timedOut()
+      return { kind: 'error', status: 502, error: `无法连接上游视频接口：${errText(e)}` }
+    }
+
+    // 2xx 或 404（任务已不存在/已过期）均按已取消处理；不读取/保留响应体
+    if (res.ok || res.status === 404) {
+      try {
+        await res.body?.cancel?.()
+      } catch {
+        /* ignore */
+      }
+      if (clientSignal?.aborted) return aborted()
+      return { kind: 'ok' }
+    }
+
+    const text = await safeReadErrorText(res, MAX_UPSTREAM_ERROR_BYTES)
+    if (clientSignal?.aborted) return aborted()
+    if (timeoutSignal.aborted) return timedOut()
+    return {
+      kind: 'error',
+      status: bridgeHttpStatusForUpstream(res.status),
+      error: `取消上游视频任务失败：${mapUpstreamError(res.status, text, config.apiKey)}`,
+    }
+  }
+
+  /**
+   * 取消 job：
+   *   - done → 200 { ok:true, canceled:false, status:'completed' }（不删除已有资产）；
+   *   - canceled → 200 { ok:true, canceled:true }（幂等）；
+   *   - error → 200 { ok:true, canceled:false, status:'error' }；
+   *   - pending → DELETE 上游；成功（含上游 404）后标记 canceled 并清空资产字节；
+   *     上游取消失败返回对应状态且 job 保持 pending 可重试。
+   */
+  async function cancelJob(job, clientSignal) {
+    if (job.status === 'done') return { status: 200, body: { ok: true, canceled: false, status: 'completed' } }
+    if (job.status === 'canceled') return { status: 200, body: { ok: true, canceled: true } }
+    if (job.status === 'error') return { status: 200, body: { ok: true, canceled: false, status: 'error' } }
+
+    if (job.upstreamId) {
+      const result = await cancelUpstream(job, clientSignal)
+      if (result.kind === 'aborted') return { status: 499, body: { ok: false, error: '请求已取消' } }
+      if (result.kind === 'error') return { status: result.status, body: { ok: false, error: result.error } }
+    }
+
+    if (job.asset) {
+      storedBytes = Math.max(0, storedBytes - job.asset.bytes.length)
+      job.asset = null
+    }
+    job.status = 'canceled'
+    job.error = ''
+    job.errorStatus = 0
+    job.updatedAt = Date.now()
+    return { status: 200, body: { ok: true, canceled: true } }
   }
 
   function newClientAbort(res) {
@@ -828,6 +913,28 @@ export function createCloudVideoServer(overrides = {}) {
         const result = await task
         if (res.writableEnded || res.destroyed || result.status === 499) return
         json(res, result.status, result.body, result.headers || {})
+        return
+      }
+
+      const cancelMatch = pathname.match(/^\/promptforge\/jobs\/([^/]+)\/cancel$/)
+      if (cancelMatch) {
+        if (req.method !== 'POST') return methodNotAllowed('POST')
+        // 取消不需要请求体：小 JSON/空体一律忽略并排空，避免连接挂起
+        req.resume()
+        cleanupExpired()
+        const job = jobs.get(decodeSegment(cancelMatch[1]))
+        if (!job) {
+          json(res, 404, { ok: false, error: '任务不存在或已过期' })
+          return
+        }
+        const { ac, release } = newClientAbort(res)
+        try {
+          const result = await cancelJob(job, ac.signal)
+          if (res.writableEnded || res.destroyed || result.status === 499) return
+          json(res, result.status, result.body, result.headers || {})
+        } finally {
+          release()
+        }
         return
       }
 

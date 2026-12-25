@@ -11,6 +11,7 @@ import {
   isRetryableStatus,
   parseGenerationReply,
   parseProviderConfig,
+  parseRetryAfterMs,
   splitDataUrl,
 } from '../src/lib/generation.ts'
 import { planGenerationBatch } from '../src/lib/generationplan.ts'
@@ -116,6 +117,46 @@ check(
 )
 check('响应：缺少 asset/pending → error', parseGenerationReply({ ok: true }).kind === 'error')
 check('响应：非对象 → error', parseGenerationReply('x').kind === 'error')
+check(
+  '响应：pending.cancelUrl 合法保留、非法/缺失为 undefined，pollMs 夹紧不变',
+  (() => {
+    const ok = parseGenerationReply({
+      pending: { statusUrl: 'http://x/s', cancelUrl: 'http://x/s/cancel', pollMs: 1 },
+    })
+    const badStatus = parseGenerationReply({ pending: { statusUrl: 'ftp://x/s' } })
+    const badCancel = parseGenerationReply({
+      pending: { statusUrl: 'http://x/s', cancelUrl: 'javascript:alert(1)', pollMs: 999_999 },
+    })
+    const missing = parseGenerationReply({ pending: { statusUrl: 'http://x/s', pollMs: 500 } })
+    return (
+      ok.kind === 'pending' &&
+      ok.cancelUrl === 'http://x/s/cancel' &&
+      ok.pollMs === 200 &&
+      badStatus.kind === 'error' &&
+      badCancel.kind === 'pending' &&
+      badCancel.cancelUrl === undefined &&
+      badCancel.pollMs === 60_000 &&
+      missing.kind === 'pending' &&
+      missing.cancelUrl === undefined &&
+      missing.pollMs === 500 &&
+      parseGenerationReply({ pending: { statusUrl: 'http://x/s', cancelUrl: 123 } }).cancelUrl === undefined
+    )
+  })(),
+)
+check(
+  '重试：parseRetryAfterMs 数字秒 / HTTP-date / 非法 / 夹紧',
+  parseRetryAfterMs('2') === 2000 &&
+    parseRetryAfterMs('0') === 0 &&
+    parseRetryAfterMs(' 3 ') === 3000 &&
+    parseRetryAfterMs('120') === 60_000 &&
+    parseRetryAfterMs('Wed, 21 Oct 2015 07:28:00 GMT', Date.parse('2015-10-21T07:27:55Z')) === 5000 &&
+    parseRetryAfterMs('Wed, 21 Oct 2015 07:28:00 GMT', Date.parse('2015-10-21T07:28:10Z')) === 0 &&
+    parseRetryAfterMs('not-a-date') === undefined &&
+    parseRetryAfterMs('') === undefined &&
+    parseRetryAfterMs(null) === undefined &&
+    parseRetryAfterMs('-1') === undefined &&
+    parseRetryAfterMs('2.5') === undefined,
+)
 
 check('配置：拒绝非 http(s)', parseProviderConfig({ endpoint: 'ftp://x' }) === null)
 check('配置：超时下限 10s', parseProviderConfig({ endpoint: 'http://x', timeoutMs: 1 }).timeoutMs === 10_000)
