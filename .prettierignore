@@ -1,0 +1,11 @@
+node_modules
+dist
+dist-portable
+src-tauri
+.audit
+package-lock.json
+docs
+archive
+*.md
+*.log
+.tmp-*

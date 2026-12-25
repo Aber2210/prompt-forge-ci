@@ -1,0 +1,19 @@
+node_modules
+dist
+dist-portable/
+# Tauri 编译产物（含增量缓存与绿色版数据目录，绝不入库）
+src-tauri/target
+*.log
+dom*.html
+install.log
+.tmp-*/
+.DS_Store
+
+# 代码审计产物（报告/台账，不入库）
+.audit/
+
+# Vitest 覆盖率产物
+coverage/
+
+# 性能基准趋势产物（check-perf.mjs 每次运行生成，CI 以 artifact 上传）
+perf-report.json

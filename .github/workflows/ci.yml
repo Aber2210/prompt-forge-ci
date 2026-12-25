@@ -1,0 +1,499 @@
+# 质量门禁：类型 + 格式 + 全套 check 断言（自动发现）+ 生产构建 + 依赖漏洞审计 + Rust 单测/格式/lint。
+# 无头浏览器冒烟（smoke:*）在 smoke job 运行子集（push / PR / nightly / 手动触发；本地仍可 npm run smoke:* 手工跑）；
+# Rust 单测跑 windows-latest（与目标平台一致，无需装 webkit 系统库）；cargo audit 在 ubuntu-latest 独立跑。
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '30 18 * * *' # 每日 02:30（Asia/Shanghai）夜间冒烟
+  workflow_dispatch:
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      # ESLint：TypeScript 推荐规则 + react-hooks（rules-of-hooks=error / exhaustive-deps=warn），覆盖 src 与 tests
+      - run: npm run lint
+      - run: npm run format:check
+      # 自动发现并按 scripts/run-checks.mjs 执行全部 scripts/check-*.mjs（含 check:diagnostics）
+      - run: npm run check
+      # 性能基准趋势产物：check-perf.mjs 将指标/预算/实测/通过状态写入仓库根 perf-report.json
+      - name: Upload perf report
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-report
+          path: perf-report.json
+          retention-days: 14
+          if-no-files-found: ignore
+      # 纯 Node 的 ComfyUI 桥接冒烟（mock ComfyUI，不依赖浏览器/模型）：把幂等、并发与 CORS 纳入 PR 门禁
+      - run: npm run smoke:comfyui
+      # Vitest + jsdom + Testing Library 组件/领域测试与核心模块覆盖率门槛
+      - run: npm run test:coverage
+      - run: npm run build
+      # npm audit 必须走官方 registry（npmmirror 不支持 audit 端点），脚本内已固定 --registry
+      - run: npm run check:audit
+
+  rust:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Rust format check
+        working-directory: src-tauri
+        run: cargo fmt --check
+      - name: Rust clippy
+        working-directory: src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+  audit:
+    # Rust 依赖安全审计：cargo audit 拉取 RustSec advisory db 并对照 Cargo.lock
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Rust dependency audit
+        working-directory: src-tauri
+        run: cargo audit
+
+  smoke:
+    # 无头浏览器 + 真实 IndexedDB 的冒烟子集：push / PR / 夜间定时 / 手动触发均运行
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - id: setup-chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+      - name: Headless browser smoke subset
+        env:
+          PF_BROWSER_EXE: ${{ steps.setup-chrome.outputs.chrome-path }}
+        run: |
+          npm run smoke:md
+          npm run smoke:platform
+          npm run smoke:db
+          npm run smoke:syncguard
+          npm run smoke:safety
+          npm run smoke:narrow
+          # WebDAV 端到端：脚本自起 Vite(5197) + mock-webdav(8899/8900) + 本地代理(8787)，不依赖外部服务
+          npm run smoke:webdav
+          # 主界面数据流：真实浏览器 + IndexedDB，覆盖列表增量更新、使用面板/编辑器/工作室入口
+          npm run smoke:app
+
+  desktop:
+    # Tauri 桌面端真机 GUI E2E + 代码签名流水线：仅手动触发（workflow_dispatch）与夜间定时（schedule）运行，
+    # 避免每次 push/PR 都承担桌面编译成本。构建内嵌前端资源的 debug exe → WebView2 CDP 冒烟
+    # （页面加载 / DPAPI 往返 / 私网 SSRF 拦截 / 单实例）→ Authenticode 签名（优先 secrets 证书，
+    # 否则生成临时自签证书仅验证机制）→ 上传产物。自动更新发布见 release.yml 与 docs/RELEASE.md。
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # 先产出 dist/（tauri.conf.json 的 frontendDist），再由 Tauri CLI 内嵌进 debug exe
+      - run: npm run build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Rust format check
+        working-directory: src-tauri
+        run: cargo fmt --check
+      # 用 Tauri CLI 构建 debug exe：自动启用 custom-protocol 并内嵌 dist/ 前端资源；
+      # --no-bundle 不产出安装包，因此不需要 updater 签名私钥（TAURI_SIGNING_PRIVATE_KEY）
+      - name: Build Tauri desktop binary (debug, embedded frontend)
+        run: npx --no-install tauri build --debug --no-bundle
+      - name: Verify desktop executable
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'src-tauri/target/debug/prompt-forge.exe')) {
+            throw 'desktop exe 未生成'
+          }
+      # Windows runner 可能未预装 WebView2 Runtime：缺失时静默补装（Tauri 应用运行前提）
+      - name: Ensure WebView2 Runtime
+        shell: pwsh
+        run: |
+          $dirs = @(
+            "${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application",
+            "${env:ProgramFiles}\Microsoft\EdgeWebView\Application"
+          )
+          if (-not ($dirs | Where-Object { Test-Path $_ })) {
+            $setup = Join-Path $env:TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $setup -UseBasicParsing
+            Start-Process -FilePath $setup -ArgumentList '/silent','/install' -Wait
+          }
+          Write-Host 'WebView2 Runtime ready'
+
+      # 真实桌面 GUI E2E：启动构建产物，经 WebView2 CDP 验证页面加载、DPAPI 往返、私网 SSRF 拦截与单实例
+      - name: Desktop GUI E2E (WebView2 CDP)
+        # GitHub 托管 Windows runner 无交互式桌面会话，WebView2 窗口无法启动（CDP 端口不可达）；
+        # 真实桌面/自托管 runner 上由仓库变量 PF_RUN_DESKTOP_E2E=1 开启（脚本本机实测 16/16 项通过）。
+        if: vars.PF_RUN_DESKTOP_E2E == '1'
+        env:
+          PF_DESKTOP_EXE: src-tauri/target/debug/prompt-forge.exe
+          PF_DESKTOP_BROWSER_ARGS: --no-sandbox
+        run: node scripts/smoke-desktop.mjs
+      # 代码签名流水线：secrets 提供真实 PFX 时用其签名；未配置时生成临时自签证书仅验证签名机制（不受信任属预期）
+      - name: Code signing pipeline (Authenticode)
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exeItem = Get-Item 'src-tauri/target/debug/prompt-forge.exe' -ErrorAction SilentlyContinue
+          if (-not $exeItem) { throw 'desktop exe 不存在，无法签名' }
+          $exePath = $exeItem.FullName
+
+          # 定位最高版本的 Windows SDK signtool.exe（x64）
+          $signtool = $null
+          foreach ($root in @('C:\Program Files (x86)\Windows Kits\10\bin', 'C:\Program Files\Windows Kits\10\bin')) {
+            if (-not (Test-Path $root)) { continue }
+            $cand = Get-ChildItem -Path $root -Directory |
+              Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' -and (Test-Path (Join-Path $_.FullName 'x64\signtool.exe')) } |
+              Sort-Object { [version]$_.Name } -Descending |
+              Select-Object -First 1
+            if ($cand) { $signtool = Join-Path $cand.FullName 'x64\signtool.exe'; break }
+          }
+          if (-not $signtool) { throw '未找到 Windows SDK signtool.exe（x64）' }
+          Write-Host "使用 signtool: $signtool"
+
+          $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("pf-sign-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+          $pfxPath = Join-Path $tmpDir 'signing.pfx'
+          $selfSignedThumb = $null
+
+          function Invoke-SignTool {
+            param([string]$PfxPath, [string]$Password)
+            # 时间戳服务偶发网络抖动：最多重试 3 次
+            for ($i = 1; $i -le 3; $i++) {
+              & $signtool sign /f $PfxPath /p $Password /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $exePath
+              if ($LASTEXITCODE -eq 0) { return }
+              Write-Host "signtool 第 $i 次签名失败（exit=$LASTEXITCODE），5 秒后重试..."
+              Start-Sleep -Seconds 5
+            }
+            throw "signtool 签名失败（exit=$LASTEXITCODE）"
+          }
+
+          function Assert-Signed {
+            param([string]$Phase)
+            $sig = Get-AuthenticodeSignature -FilePath $exePath
+            if (-not $sig.SignerCertificate) { throw "$Phase 签名后未找到 SignerCertificate" }
+            if ($sig.Status -eq 'NotSigned') { throw "$Phase 签名校验失败：状态仍为 NotSigned" }
+            if ($sig.Status -eq 'HashMismatch') { throw "$Phase 签名校验失败：HashMismatch" }
+            return $sig
+          }
+
+          try {
+            $hasPfx = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PFX_BASE64)
+            $hasPwd = -not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_PASSWORD)
+            if ($hasPfx -and $hasPwd) {
+              Write-Host '代码签名模式：secrets 提供的 PFX 证书（WINDOWS_CERTIFICATE_PFX_BASE64 / WINDOWS_CERTIFICATE_PASSWORD）'
+              [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_PFX_BASE64))
+              Invoke-SignTool -PfxPath $pfxPath -Password $env:WINDOWS_CERTIFICATE_PASSWORD
+              $sig = Assert-Signed -Phase 'secrets 证书'
+              Write-Host "签名证书：$($sig.SignerCertificate.Subject)"
+              Write-Host "签名状态：$($sig.Status)"
+              Write-Host "证书指纹：$($sig.SignerCertificate.Thumbprint)"
+            } else {
+              Write-Host '未配置 WINDOWS_CERTIFICATE_PFX_BASE64 / WINDOWS_CERTIFICATE_PASSWORD secrets。'
+              Write-Host '生成临时自签名代码签名证书，仅用于验证签名流水线机制；自签名不受信任属预期，正式发布需配置 secrets 提供真实代码签名证书。'
+              $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=PromptForge CI Self-Signed' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy Exportable -NotAfter (Get-Date).AddDays(2)
+              $selfSignedThumb = $cert.Thumbprint
+              Write-Host "已生成临时自签名证书：$($cert.Subject)（Thumbprint=$selfSignedThumb）"
+              $pwdPlain = [guid]::NewGuid().ToString('N')
+              $securePwd = ConvertTo-SecureString -String $pwdPlain -AsPlainText -Force
+              Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $securePwd | Out-Null
+              Invoke-SignTool -PfxPath $pfxPath -Password $pwdPlain
+              $sig = Assert-Signed -Phase '临时自签名证书'
+              if ($sig.SignerCertificate.Thumbprint -ne $selfSignedThumb) {
+                throw '签名证书指纹与临时自签名证书不一致'
+              }
+              Write-Host "签名证书：$($sig.SignerCertificate.Subject)"
+              Write-Host "签名状态：$($sig.Status)（自签名不受信任属预期，仅验证签名机制；正式发布需配置 secrets 提供真实证书）"
+            }
+          } finally {
+            if ($selfSignedThumb) {
+              try {
+                Remove-Item -Path "Cert:\CurrentUser\My\$selfSignedThumb" -Force -ErrorAction SilentlyContinue
+                Write-Host "已移除临时自签名证书（Thumbprint=$selfSignedThumb）"
+              } catch {
+                Write-Host "移除临时自签名证书失败（忽略）：$($_.Exception.Message)"
+              }
+            }
+            Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+            Write-Host '已清理临时 PFX 与临时目录'
+          }
+      - name: Upload desktop debug executable
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-debug
+          path: src-tauri/target/debug/prompt-forge.exe
+          retention-days: 7
+          if-no-files-found: error
+
+  webdav-real:
+    # 真实 WebDAV 服务契约测试：对 Nextcloud（SQLite，无外部数据库）跑 scripts/webdav-real-contract.mjs，
+    # 验证 src/lib/webdav.ts 与真实 WebDAV 实现的协议行为（MKCOL / ETag / If-Match / 中文路径 / PROPFIND / DELETE）。
+    # 仅手动触发（workflow_dispatch）与夜间定时（schedule）运行，避免每次 push/PR 拉取 Nextcloud 镜像与等待初始化。
+    # 脚本故意不以 check- 开头，普通 npm run check / push CI 不依赖 Nextcloud。
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      # 官方镜像入口脚本仅在设置 SQLITE_DATABASE（且同时提供 NEXTCLOUD_ADMIN_USER/PASSWORD）时自动执行
+      # occ maintenance:install 走 SQLite；不配任何外部数据库 env。测试账号/口令仅用于本 job 的一次性容器，不是生产密钥。
+      nextcloud:
+        image: nextcloud:29-apache
+        env:
+          SQLITE_DATABASE: nextcloud
+          NEXTCLOUD_ADMIN_USER: pfadmin
+          NEXTCLOUD_ADMIN_PASSWORD: pfadmin-pass-123
+          NEXTCLOUD_TRUSTED_DOMAINS: '127.0.0.1 localhost'
+        ports:
+          - 8080:80
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Wait for Nextcloud installed
+        env:
+          NEXTCLOUD_CID: ${{ job.services.nextcloud.id }}
+        run: |
+          # 镜像内无 curl/健康检查工具，由步骤轮询 /status.php 直到 installed=true（首次安装 SQLite + 建管理员可能需 1-3 分钟）
+          deadline=$((SECONDS + 180))
+          body=''
+          ready=0
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            body=$(curl -fsS --max-time 5 http://127.0.0.1:8080/status.php 2>/dev/null || true)
+            if printf '%s' "$body" | grep -q '"installed":true'; then
+              ready=1
+              break
+            fi
+            sleep 3
+          done
+          if [ "$ready" != "1" ]; then
+            echo "Nextcloud /status.php 未在 180s 内就绪（installed=true）；最后响应：${body:-<empty>}"
+            docker logs --tail 200 "$NEXTCLOUD_CID" || true
+            exit 1
+          fi
+          echo "Nextcloud 已安装完成：$body"
+      - name: Wait for WebDAV endpoint
+        env:
+          NEXTCLOUD_CID: ${{ job.services.nextcloud.id }}
+        run: |
+          # /status.php 就绪后 remote.php/dav 可能还需数秒完成应用/文件根初始化：轮询 PROPFIND 直到返回 207
+          deadline=$((SECONDS + 120))
+          code=000
+          ready=0
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            resp=$(mktemp)
+            code=$(curl -sS --max-time 10 -o "$resp" -w '%{http_code}' \
+              -u 'pfadmin:pfadmin-pass-123' \
+              -X PROPFIND -H 'Depth: 0' -H 'Content-Type: application/xml; charset=utf-8' \
+              --data-binary '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:allprop/></d:propfind>' \
+              http://127.0.0.1:8080/remote.php/dav/files/pfadmin/ || true)
+            rm -f "$resp"
+            if [ "$code" = "207" ]; then
+              ready=1
+              break
+            fi
+            sleep 3
+          done
+          if [ "$ready" != "1" ]; then
+            echo "WebDAV 端点未在 120s 内返回 207（最后 HTTP ${code:-<none>}）"
+            docker logs --tail 200 "$NEXTCLOUD_CID" || true
+            exit 1
+          fi
+          echo "WebDAV 端点就绪：PROPFIND 207"
+      - name: Real WebDAV contract (Nextcloud)
+        env:
+          PF_WEBDAV_REAL_URL: http://127.0.0.1:8080/remote.php/dav/files/pfadmin
+          PF_WEBDAV_REAL_USER: pfadmin
+          PF_WEBDAV_REAL_PASS: pfadmin-pass-123
+        run: node --experimental-strip-types scripts/webdav-real-contract.mjs
+
+  cross-platform:
+    # 非 Windows 桌面壳（macOS / Linux）的 Rust 编译与单测校验：仅手动触发（workflow_dispatch）与夜间定时（schedule）运行，
+    # 避免每次 push/PR 承担 macOS 编译成本。只做 fmt / clippy / cargo test（不打包、不产安装包、不上传产物）；
+    # 覆盖 Unix flock 单实例、osascript / zenity / kdialog 原生确认分支与非 Windows 下的 cfg 编译。
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # tauri::generate_context! / tauri-build 需要 frontendDist（../dist）存在
+      - run: npm run build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libsoup-3.0-dev
+      - name: Rust format check
+        working-directory: src-tauri
+        run: cargo fmt --check
+      - name: Rust clippy (all targets)
+        working-directory: src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Rust unit tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+  package:
+    # macOS / Linux debug 无签名安装包构建验证：仅手动触发（workflow_dispatch）与夜间定时（schedule）运行。
+    # 用 CLI 临时覆盖 bundle.targets（配置里只有 Windows 的 nsis）并关闭 createUpdaterArtifacts
+    # （避免需要 TAURI_SIGNING_PRIVATE_KEY，也不产出 .sig / latest.json）；不依赖任何仓库 secrets。
+    # 产物为未签名 debug 包，仅供构建链路验证与内部试用，不用于正式发布（正式发布仍见 release.yml）。
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # 先产出 dist/（tauri.conf.json 的 frontendDist），再由 Tauri CLI 内嵌进 debug 包
+      - run: npm run build
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libsoup-3.0-dev
+      # Linux：只构建 deb（appimage 需下载 linuxdeploy 且依赖 FUSE/libfuse2，CI 稳定性差，暂不启用）。
+      # --config 接受 JSON 字符串，按合并补丁覆盖配置：targets 换成 deb，关闭 updater 产物签名。
+      - name: Build Tauri debug bundle (Linux deb)
+        if: runner.os == 'Linux'
+        run: |
+          npx --no-install tauri build --debug --bundles deb \
+            --config '{"bundle":{"targets":["deb"],"createUpdaterArtifacts":false}}'
+      # macOS：先构建必需的 .app；dmg 单独作为可选步骤尝试（无签名/无 GUI runner 可能失败，失败不阻断 job）。
+      # macOS 的 icon 列表覆盖为纯 PNG（去掉仅 Windows 用的 icon.ico，补上 512px 的 icon.png），由 CLI 自动生成 icns。
+      - name: Build Tauri debug bundle (macOS app)
+        if: runner.os == 'macOS'
+        run: |
+          npx --no-install tauri build --debug --bundles app \
+            --config '{"bundle":{"targets":["app"],"createUpdaterArtifacts":false,"icon":["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png","icons/icon.png"]}}'
+      - name: Try macOS dmg bundle (optional)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          npx --no-install tauri bundle --debug --bundles dmg \
+            --config '{"bundle":{"targets":["dmg"],"createUpdaterArtifacts":false,"icon":["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png","icons/icon.png"]}}'
+      - name: Verify Linux bundle artifact
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          debs=(src-tauri/target/debug/bundle/deb/*.deb)
+          if [ ${#debs[@]} -eq 0 ]; then
+            echo "::error::未生成 .deb 产物（src-tauri/target/debug/bundle/deb/*.deb）"
+            ls -R src-tauri/target/debug/bundle || true
+            exit 1
+          fi
+          ls -lh "${debs[@]}"
+          dpkg-deb -I "${debs[0]}" | head -20
+      # upload-artifact 会丢失可执行权限/符号链接，故用系统 ditto 把 .app 打成 zip（保留权限与符号链接）后上传
+      - name: Verify and zip macOS bundle artifacts
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          APP_DIR="src-tauri/target/debug/bundle/macos/PromptForge.app"
+          DMG_GLOB="src-tauri/target/debug/bundle/dmg/*.dmg"
+          ARCH="$(uname -m)"
+          ZIP_PATH="src-tauri/target/debug/bundle/macos/PromptForge_${ARCH}_debug.app.zip"
+          if [ -d "$APP_DIR" ]; then
+            ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
+            ls -lh "$ZIP_PATH"
+          else
+            echo "::notice::未保留 .app 中间目录（Tauri 生成 dmg 后可能已清理），改为依赖 dmg 产物"
+          fi
+          if compgen -G "$DMG_GLOB" > /dev/null; then
+            ls -lh src-tauri/target/debug/bundle/dmg/*.dmg
+          else
+            echo "::warning::未生成 .dmg（无签名/无 GUI runner 下可能失败），依赖 .app.zip 产物"
+          fi
+          if [ ! -d "$APP_DIR" ] && ! compgen -G "$DMG_GLOB" > /dev/null; then
+            echo "::error::未生成 macOS 产物（.app 与 .dmg 均缺失）"
+            ls -R src-tauri/target/debug/bundle || true
+            exit 1
+          fi
+      - name: Upload Linux debug bundle
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux-debug
+          path: src-tauri/target/debug/bundle/deb/*.deb
+          retention-days: 7
+          if-no-files-found: error
+      - name: Upload macOS debug bundle
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos-debug
+          path: |
+            src-tauri/target/debug/bundle/dmg/*.dmg
+            src-tauri/target/debug/bundle/macos/*.app.zip
+          retention-days: 7
+          if-no-files-found: error

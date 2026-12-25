@@ -1,0 +1,31 @@
+import { useEffect } from 'react'
+import { getSetting } from '../lib/db.ts'
+import { autoSyncOnStart, startAutoSync, stopAutoSync } from '../lib/sync.ts'
+import { requestPersistence, startAutoSnapshot, stopAutoSnapshot } from '../lib/persistence.ts'
+import { runMaintenance } from '../lib/maintenance.ts'
+import type { ProxyMode } from '../lib/importers.ts'
+import { setAllowPrivate } from '../lib/http.ts'
+
+/**
+ * 启动副作用：读取代理与私网访问设置，启动自动同步、持久化/定时快照与存储维护，
+ * 卸载时停止后台任务。
+ */
+export function useAppStartup(setProxyMode: (p: ProxyMode) => void) {
+  // 初始化
+  useEffect(() => {
+    void getSetting<ProxyMode>('proxy', 'direct').then(setProxyMode)
+    // 桌面端 pf_fetch 的私网目标开关（M-2）：跟随用户设置，默认关
+    void getSetting<boolean>('net:allowPrivate', false).then((v) => setAllowPrivate(v === true))
+    startAutoSync()
+    void autoSyncOnStart()
+    // 数据固化：申请持久化配额 + 启动定时快照（数据有变动才写盘）
+    void requestPersistence()
+    startAutoSnapshot()
+    // 存储维护：清掉过期墓碑 / 超量版本 / 超期回收站（内部有 24 小时节流，不必担心每次启动都扫库）
+    void runMaintenance()
+    return () => {
+      stopAutoSync()
+      stopAutoSnapshot()
+    }
+  }, [setProxyMode])
+}

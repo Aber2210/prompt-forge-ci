@@ -1,0 +1,43 @@
+[package]
+name = "prompt-forge"
+version = "0.1.0"
+description = "PromptForge —— 现代化提示词管理器"
+authors = ["PromptForge"]
+edition = "2021"
+rust-version = "1.77.2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+# 版本号必须和 npm 侧的 @tauri-apps/* 保持 major.minor 一致，
+# 否则 tauri build 会直接报版本不匹配并拒绝构建。改 npm 包记得同步这里。
+[dependencies]
+tauri = { version = "2.12", features = [] }
+serde = { version = "1", features = ["derive"] }
+# pf_fetch 二进制帧的元数据 JSON 序列化（P-04）；版本由 tauri 传递依赖锁定，离线可用
+serde_json = "1"
+# 桌面端网络请求走自建 pf_fetch 命令（main.rs），绕开 WebView 的 CORS，
+# 同时对目标做环回/私网/链路本地拦截（M-2）。不再使用 tauri-plugin-http
+# （其 capabilities 全通配任意 URL，等于给前端一个 SSRF 原语）。
+#
+# reqwest 刻意不启用 cookie 特性：cookie 持久化会往 C 盘写 .cookies——
+# 绿色版要求数据只跟程序走。本应用用 Basic 头认证，不需要 cookie。
+reqwest = { version = "0.12", default-features = false, features = [
+  "rustls-tls", "http2",
+] }
+url = "2"
+base64 = "0.22"
+# 同步口令签名（B1）：PBKDF2-HMAC-SHA256 与 HMAC-SHA256。
+# sha2 已是 rustls 的传递依赖并锁定在 Cargo.lock（0.10.9），显式声明后离线可构建；
+# HMAC/PBKDF2 组合逻辑在 secret_vault.rs 内手写，不额外引入 hmac/pbkdf2 crate。
+sha2 = "0.10"
+# 桌面端自动更新：检查 GitHub Releases 的 latest.json、验证签名并下载安装 NSIS 更新包
+tauri-plugin-updater = "2"
+
+# 发布构建：体积优先
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true
