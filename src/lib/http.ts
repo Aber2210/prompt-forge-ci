@@ -59,6 +59,8 @@ export interface HostAllowlist {
   getAllowPrivate: () => boolean
   /** 登记一个允许私网访问的主机名（仅 WebDAV 请求在发出前调用；需 await 保证 Rust 侧已落地） */
   allowPrivateForHost: (host: string) => Promise<void>
+  /** 目标主机是否已在本次会话登记为受信端点（或开关开启时已放行私网）；只读查询，不弹确认、不登记新主机 */
+  isKnownAllowedHost: (rawUrl: string) => boolean
 }
 
 /** 默认推送实现：把白名单全量推给 Rust；浏览器端无操作。失败时保持拒绝（fail-closed）。 */
@@ -90,13 +92,22 @@ export function createHostAllowlist(
     await push(hosts)
   }
 
+  const hostOfUrl = (rawUrl: string): string => {
+    const raw = (rawUrl ?? '').trim()
+    if (!raw) return ''
+    try {
+      const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`)
+      return u.hostname.trim().toLowerCase()
+    } catch {
+      return ''
+    }
+  }
+
   return {
     allowHostForTrustedEndpoint: async (rawUrl) => {
       if (!isTauri) return
       try {
-        const raw = (rawUrl ?? '').trim()
-        const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`)
-        const h = u.hostname.trim().toLowerCase()
+        const h = hostOfUrl(rawUrl)
         if (!h) return
         trustedEndpointHosts.add(h)
         await pushAllowedHosts()
@@ -116,6 +127,12 @@ export function createHostAllowlist(
       allowedPrivateHosts.add(h)
       await pushAllowedHosts()
     },
+    isKnownAllowedHost: (rawUrl) => {
+      if (!isTauri) return false
+      const h = hostOfUrl(rawUrl)
+      if (!h) return false
+      return trustedEndpointHosts.has(h) || (allowPrivateGlobal && allowedPrivateHosts.has(h))
+    },
   }
 }
 
@@ -134,6 +151,9 @@ export const getAllowPrivate = hostAllowlist.getAllowPrivate
 
 /** 确保白名单在 Rust 侧的更新语义（S-01：新增主机会弹原生确认框，拒绝则不放行） */
 export const allowPrivateForHost = hostAllowlist.allowPrivateForHost
+
+/** 只读查询主机是否已在本次会话的受信端点/已放行私网集合中（不触发确认框、不登记新主机） */
+export const isKnownAllowedHost = hostAllowlist.isKnownAllowedHost
 
 /* ---------------- 桌面端 pf_fetch 桥 ---------------- */
 

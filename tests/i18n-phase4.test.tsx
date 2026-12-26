@@ -34,7 +34,7 @@ function phase4Keys(): I18nKey[] {
 describe('i18n 阶段 4 字典', () => {
   it('阶段 4 各分组均有 zh/en 成对且非空', () => {
     const keys = phase4Keys()
-    expect(keys.length).toBe(396)
+    expect(keys.length).toBe(402) // 阶段 4 396 + C2 桌面流式下载 6（studio.shot.asset.download*）
     for (const prefix of PHASE4_PREFIXES) {
       expect(
         keys.some((k) => k.startsWith(prefix)),

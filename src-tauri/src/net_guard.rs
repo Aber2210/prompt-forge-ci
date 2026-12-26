@@ -562,3 +562,14 @@ pub(crate) fn pinned_http_client(
     }
     Ok(c)
 }
+
+/// 测试期互斥：`ALLOWED_PRIVATE_HOSTS` 是进程级全局状态，涉及放行主机的测试
+/// （既有 `global_allowlist_is_the_only_source_of_private_permission` 与 `stream_fetch` 的本地 HTTP 测试）
+/// 必须串行并各自恢复为空，避免并行执行时互相清空白名单造成偶发失败。
+#[cfg(test)]
+pub(crate) fn allowlist_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}

@@ -7,6 +7,7 @@ mod net_guard;
 mod secret_vault;
 mod secrets;
 mod single_instance;
+mod stream_fetch;
 
 use secrets::{portable_data_dir, redact_secrets};
 
@@ -64,6 +65,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             http_fetch::pf_fetch,
             http_fetch::pf_abort,
+            stream_fetch::pf_fetch_stream,
             secret_vault::pf_vault_set,
             secret_vault::pf_vault_import_legacy,
             secret_vault::pf_vault_delete,
@@ -381,6 +383,7 @@ mod tests {
 
     #[test]
     fn global_allowlist_is_the_only_source_of_private_permission() {
+        let _lock = crate::net_guard::allowlist_test_lock();
         let u = |s: &str| reqwest::Url::parse(s).unwrap();
         // 大小写与尾点归一
         set_allowed_private_hosts(vec!["NAS.LAN.".to_string(), "   ".to_string()]);

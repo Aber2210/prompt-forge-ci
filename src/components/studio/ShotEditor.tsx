@@ -1,11 +1,14 @@
 /** 自 StudioView.tsx 拆分（原样迁移，行为不变）。 */
 import { useEffect, useRef, useState } from 'react'
 import { useLiveQuery } from 'dexie-react-hooks'
-import { ChevronDown, ChevronUp, Film, Image as ImageIcon, Trash2, Upload } from 'lucide-react'
+import { ChevronDown, ChevronUp, Download, Film, Image as ImageIcon, Trash2, Upload } from 'lucide-react'
 import { db } from '../../lib/db.ts'
 import type { ProjectAsset, Shot, VideoShotStatus } from '../../lib/types.ts'
 import { updateShot } from '../../lib/studio.ts'
 import { assetObjectUrl, deleteProjectAsset, saveProjectAsset } from '../../lib/assets.ts'
+import { streamDownloadToDisk } from '../../lib/download-stream.ts'
+import { formatBytes } from '../../lib/persistence-snapshot.ts'
+import { IS_TAURI } from '../../lib/platform.ts'
 import { isCanceled, loadProvider, runShot } from '../../lib/runner.ts'
 import { type GenerationKind } from '../../lib/generation.ts'
 import { Button, IconButton, Input, Label, Select, Textarea, useConfirm } from '../ui.tsx'
@@ -406,7 +409,13 @@ export function AssetSection({
 
 export function AssetChip({ asset, onDelete }: { asset: ProjectAsset; onDelete: () => void }) {
   const { t } = useI18n()
+  const toast = useUI((s) => s.toast)
   const [url, setUrl] = useState<string | null>(null)
+  const [downloading, setDownloading] = useState(false)
+  const downloadCtrl = useRef<AbortController | null>(null)
+  useEffect(() => {
+    return () => downloadCtrl.current?.abort()
+  }, [])
   useEffect(() => {
     let alive = true
     let obj: string | null = null
@@ -425,6 +434,26 @@ export function AssetChip({ asset, onDelete }: { asset: ProjectAsset; onDelete: 
   }, [asset.uri])
 
   const name = typeof asset.meta?.name === 'string' ? asset.meta.name : asset.uri.split('/').pop()
+  // 仅桌面端对远程 http(s) 资产提供「下载到本地」（OPFS 资产已在本地；浏览器端无本地落盘能力）
+  const canDownload = IS_TAURI && /^https?:\/\//i.test(asset.uri)
+  const downloadRemote = async () => {
+    if (downloading) return
+    setDownloading(true)
+    const ctrl = new AbortController()
+    downloadCtrl.current = ctrl
+    try {
+      const res = await streamDownloadToDisk({ url: asset.uri, signal: ctrl.signal })
+      if (!res.ok) {
+        if (res.canceled) toast(t('studio.shot.asset.downloadCanceled'), 'info')
+        else toast(res.error || t('studio.shot.asset.downloadFailed'), 'error')
+        return
+      }
+      toast(t('studio.shot.asset.downloaded', { path: res.path, size: formatBytes(res.bytes) }), 'ok')
+    } finally {
+      downloadCtrl.current = null
+      setDownloading(false)
+    }
+  }
   return (
     <div className="flex items-center gap-2 rounded-lg border border-border p-1.5">
       {asset.mime?.startsWith('image/') && url ? (
@@ -443,6 +472,25 @@ export function AssetChip({ asset, onDelete }: { asset: ProjectAsset; onDelete: 
           {t('studio.shot.asset.open')}
         </button>
       )}
+      {canDownload &&
+        (downloading ? (
+          <>
+            <span className="shrink-0 text-[10.5px] text-fg-subtle">{t('studio.shot.asset.downloading')}</span>
+            <button
+              className="shrink-0 text-[11px] text-fg-subtle hover:underline"
+              onClick={() => downloadCtrl.current?.abort()}
+            >
+              {t('studio.shot.asset.downloadCancel')}
+            </button>
+          </>
+        ) : (
+          <button
+            className="flex shrink-0 items-center gap-1 text-[11px] text-accent hover:underline"
+            onClick={() => void downloadRemote()}
+          >
+            <Download size={11} /> {t('studio.shot.asset.download')}
+          </button>
+        ))}
       <IconButton className="h-7 w-7 text-danger" title={t('studio.shot.asset.deleteTitle')} onClick={onDelete}>
         <Trash2 size={12} />
       </IconButton>

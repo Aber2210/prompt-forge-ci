@@ -30,7 +30,7 @@ const ALLOWED_METHODS: &[&str] = &[
     "LOCK",
     "UNLOCK",
 ];
-const MAX_REDIRECTS: usize = 5;
+pub(crate) const MAX_REDIRECTS: usize = 5;
 
 /// pf_fetch 响应元数据（P-04）：与响应体原始字节一起打包成二进制帧经 IPC 返回。
 /// 帧格式：[4 字节大端 u32 meta 长度][meta JSON UTF-8][响应体原始字节]。
@@ -52,7 +52,7 @@ pub(crate) fn start_fetch_frame(meta_json: &[u8]) -> Vec<u8> {
 }
 
 /// 前端取消请求时 Rust 侧返回的固定错误前缀（前端映射为 AbortError）
-const FETCH_CANCELED_ERR: &str = "PF_FETCH_CANCELED";
+pub(crate) const FETCH_CANCELED_ERR: &str = "PF_FETCH_CANCELED";
 
 /// 进行中请求的取消标记：pf_abort 置位并唤醒等待中的请求 future
 #[derive(Default)]
@@ -146,7 +146,7 @@ pub fn pf_abort(request_id: String) {
 
 /// 等待 future 完成；若等待期间收到取消（pf_abort），立即以取消错误返回并丢弃 future。
 /// 自行 poll 是为了在无 tokio 直接依赖的情况下也能响应取消唤醒，避免只能等请求超时。
-async fn with_cancel<T, F>(flag: &Arc<CancelFlag>, fut: F) -> Result<T, String>
+pub(crate) async fn with_cancel<T, F>(flag: &Arc<CancelFlag>, fut: F) -> Result<T, String>
 where
     F: std::future::Future<Output = Result<T, String>>,
 {
@@ -169,6 +169,42 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
     base64::engine::general_purpose::STANDARD
         .decode(s)
         .map_err(|e| format!("请求体 base64 解码失败：{e}"))
+}
+
+/// 域名目标：把校验后的解析结果锁定到连接层（`resolve_to_addrs` 只锁 IP，保留域名做 TLS SNI/证书校验）。
+/// `pf_fetch` 与 `pf_fetch_stream` 共用，保证两条出站路径的 DNS pin 语义一致。
+pub(crate) fn hop_client_for_url(
+    cur_url: &reqwest::Url,
+    ips: &[std::net::IpAddr],
+    base_client: &reqwest::Client,
+) -> Result<reqwest::Client, String> {
+    match cur_url.host() {
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            let port = cur_url.port_or_known_default().unwrap_or(80);
+            let mut ip_strings: Vec<String> = ips.iter().map(|ip| ip.to_string()).collect();
+            ip_strings.sort();
+            let key = format!("{d}:{port}|{}", ip_strings.join(","));
+            let addrs: Vec<std::net::SocketAddr> = ips
+                .iter()
+                .map(|ip| std::net::SocketAddr::new(*ip, port))
+                .collect();
+            pinned_http_client(&key, &d, &addrs)
+        }
+        _ => Ok(base_client.clone()),
+    }
+}
+
+/// 跨源重定向后剥离不在安全白名单内的请求头（`pf_fetch` 与 `pf_fetch_stream` 共用）。
+pub(crate) fn strip_unsafe_cross_origin_headers(headers: &mut reqwest::header::HeaderMap) {
+    let to_remove: Vec<reqwest::header::HeaderName> = headers
+        .keys()
+        .filter(|name| !is_safe_cross_origin_header(name.as_str()))
+        .cloned()
+        .collect();
+    for name in to_remove {
+        headers.remove(name);
+    }
 }
 
 /* ---------------- pf_fetch 请求载荷解析（P-04 残余：原始字节请求体 IPC） ---------------- */
@@ -375,21 +411,7 @@ pub async fn pf_fetch(request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Re
         let method = reqwest::Method::from_bytes(cur_method.as_bytes())
             .map_err(|e| format!("非法 HTTP 方法：{e}"))?;
         // 域名目标：把解析结果锁定到连接层（resolve_to_addrs 只锁 IP，保留域名做 TLS SNI/证书校验）
-        let client = match cur_url.host() {
-            Some(url::Host::Domain(d)) => {
-                let d = d.trim_end_matches('.').to_ascii_lowercase();
-                let port = cur_url.port_or_known_default().unwrap_or(80);
-                let mut ip_strings: Vec<String> = ips.iter().map(|ip| ip.to_string()).collect();
-                ip_strings.sort();
-                let key = format!("{d}:{port}|{}", ip_strings.join(","));
-                let addrs: Vec<std::net::SocketAddr> = ips
-                    .iter()
-                    .map(|ip| std::net::SocketAddr::new(*ip, port))
-                    .collect();
-                pinned_http_client(&key, &d, &addrs)?
-            }
-            _ => base_client.clone(),
-        };
+        let client = hop_client_for_url(&cur_url, &ips, &base_client)?;
         let mut rb = client.request(method, cur_url.clone());
         rb = rb.timeout(req_timeout);
         // 每一跳重新按来源注入凭据：只有目标 origin 与绑定完全一致才附加 Authorization /
@@ -466,14 +488,7 @@ pub async fn pf_fetch(request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Re
                     "跨源重定向被拒绝（非 GET/HEAD 请求不跟随，防止请求体外泄）".to_string()
                 );
             }
-            let to_remove: Vec<reqwest::header::HeaderName> = cur_headers
-                .keys()
-                .filter(|name| !is_safe_cross_origin_header(name.as_str()))
-                .cloned()
-                .collect();
-            for name in to_remove {
-                cur_headers.remove(name);
-            }
+            strip_unsafe_cross_origin_headers(&mut cur_headers);
         }
         // 303 一律转 GET 并丢体；301/302 仅对 POST 这样做（与其他客户端一致）
         if let Some(new_method) = redirect_method(status.as_u16(), &cur_method) {
