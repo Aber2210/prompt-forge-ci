@@ -157,10 +157,10 @@ jobs:
           }
           Write-Host 'WebView2 Runtime ready'
 
-      # 真实桌面 GUI E2E：启动构建产物，经 WebView2 CDP 验证页面加载、DPAPI 往返、私网 SSRF 拦截、新增命令 IPC 拒绝路径与单实例
+      # 真实桌面 GUI E2E：启动构建产物，经 WebView2 CDP 验证页面加载、DPAPI 往返、私网 SSRF 拦截、新增命令 IPC 拒绝路径与正向路径（下载分块读/删除、raw 上传落盘/取消清理）与单实例
       - name: Desktop GUI E2E (WebView2 CDP)
         # GitHub 托管 Windows runner 无交互式桌面会话，WebView2 窗口无法启动（CDP 端口不可达）；
-        # 真实桌面/自托管 runner 上由仓库变量 PF_RUN_DESKTOP_E2E=1 开启（脚本本机交互桌面实测 30/30 项通过）。
+        # 真实桌面/自托管 runner 上由仓库变量 PF_RUN_DESKTOP_E2E=1 开启（脚本本机交互桌面实测 38/38 项通过）。
         if: vars.PF_RUN_DESKTOP_E2E == '1'
         env:
           PF_DESKTOP_EXE: src-tauri/target/debug/prompt-forge.exe

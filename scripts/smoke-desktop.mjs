@@ -14,6 +14,13 @@
  *      pf_assembly_upload（raw 形态 + x-pf-assembly-meta）/pf_assembly_run 非法 job/输出名被拒、
  *      pf_assembly_cancel 对不存在 job 返回 false、pf_fetch_stream 访问 127.0.0.1 被 SSRF 拦截、
  *      pf_download_info/pf_read_download_chunk/pf_remove_download 拒绝非法名与缺失文件；
+ *   f) 正向路径（N70/N67）：启动前写入含非 UTF-8 字节的 data/downloads/e2e-chunk-test.bin，
+ *      pf_download_info 返回 { name, bytes } 且字节数一致；pf_read_download_chunk 裸字节形态
+ *      （兼容 ArrayBuffer/ArrayBufferView/数组）首块 offset=0,len=4 与中段 offset=4,len=5
+ *      与源字节逐字节一致，越界 offset 返回 0 字节；pf_remove_download 返回 true 且文件已删除，
+ *      再次 pf_download_info 报「下载文件不存在」；pf_assembly_upload raw 形态（Uint8Array +
+ *      x-pf-assembly-meta）正向写入 data/exports/jobs/<job>/clips/<name> 且内容一致；
+ *      pf_assembly_cancel 无活跃进程返回 false 且清理该 job 临时目录；
  *   d) 单实例：再启动一个同 exe 子进程，须在约 10 秒内自行退出（exit code 0）。
  *
  * 注意：真实桌面 GUI（WebView2 / DPAPI / 原生确认框）只能在 Windows 桌面本地或自托管
@@ -43,6 +50,12 @@ const EXE = path.resolve(
   process.env.PF_DESKTOP_EXE || path.join('src-tauri', 'target', 'debug', 'prompt-forge.exe'),
 )
 const DATA_DIR = path.join(path.dirname(EXE), 'data')
+// 正向路径固定测试数据（含非 UTF-8 字节 0x00/0x01/0x02/0xff/0xfe，验证裸字节 IPC 不解码为文本）
+const DOWNLOAD_TEST_NAME = 'e2e-chunk-test.bin'
+const DOWNLOAD_TEST_BYTES = Buffer.from([0, 1, 2, 255, 254, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79])
+const ASSEMBLY_JOB = 'e2e-job-1234'
+const ASSEMBLY_CLIP_NAME = 'shot-001.mp4'
+const ASSEMBLY_CLIP_BYTES = Buffer.from([9, 8, 7, 6, 5])
 const TOTAL_TIMEOUT_MS = Number(process.env.PF_DESKTOP_TIMEOUT_MS) || 90_000
 const CDP_WAIT_MS = 30_000
 const READY_WAIT_MS = Number(process.env.PF_DESKTOP_READY_TIMEOUT_MS) || 45_000
@@ -114,6 +127,13 @@ async function cleanup() {
     try {
       ssrfServer?.closeAllConnections?.()
       ssrfServer?.close()
+    } catch {
+      /* noop */
+    }
+    // 尽力清理正向用例测试文件与临时 job 目录（随后仍整体删除 DATA_DIR）
+    try {
+      fs.rmSync(path.join(DATA_DIR, 'downloads', DOWNLOAD_TEST_NAME), { force: true })
+      fs.rmSync(path.join(DATA_DIR, 'exports', 'jobs', ASSEMBLY_JOB), { recursive: true, force: true })
     } catch {
       /* noop */
     }
@@ -282,6 +302,10 @@ async function main() {
   // 清理上次运行遗留的数据目录（绿色版 data/ 在 exe 同级）
   dataDirTouched = true
   await fsp.rm(DATA_DIR, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }).catch(() => {})
+
+  // 正向路径前置：由 Node 侧写入下载目录测试文件（应用启动后即可被 pf_download_info / chunk 读取）
+  await fsp.mkdir(path.join(DATA_DIR, 'downloads'), { recursive: true })
+  await fsp.writeFile(path.join(DATA_DIR, 'downloads', DOWNLOAD_TEST_NAME), DOWNLOAD_TEST_BYTES)
 
   const cdpPort = Number(process.env.PF_DESKTOP_CDP_PORT) || (await freePort())
   const extraArgs = (process.env.PF_DESKTOP_BROWSER_ARGS || '').trim()
@@ -676,6 +700,162 @@ async function main() {
       newCmds?.removeMissing?.value === false,
     newCmdsErr ||
       `bad=${String(newCmds?.removeBadName?.error ?? '').slice(0, 80)} missingValue=${JSON.stringify(newCmds?.removeMissing?.value ?? null)}`,
+  )
+
+  /* f) 正向路径（N70 流式下载文件读取/分块/删除 + N67 raw 上传落盘/临时任务清理） */
+  let positive = null
+  let positiveErr = ''
+  try {
+    positive = await ev(`
+      const invoke = window.__TAURI_INTERNALS__.invoke
+      const call = async (fn) => {
+        try {
+          return { rejected: false, value: await fn(), error: '' }
+        } catch (e) {
+          return { rejected: true, value: undefined, error: String(e) }
+        }
+      }
+      // 裸字节响应在真实 WebView2 可能为 ArrayBuffer / Uint8Array 等视图 / 数字数组：统一归一化
+      const toBytes = (r) => {
+        if (r instanceof ArrayBuffer) return new Uint8Array(r)
+        if (ArrayBuffer.isView(r)) return new Uint8Array(r.buffer, r.byteOffset, r.byteLength)
+        if (Array.isArray(r)) return Uint8Array.from(r)
+        if (r && typeof r === 'object' && typeof r.length === 'number') return Uint8Array.from(r)
+        return null
+      }
+      const fileName = ${JSON.stringify(DOWNLOAD_TEST_NAME)}
+      const info = await call(() => invoke('pf_download_info', { fileName }))
+      const firstRaw = await call(() => invoke('pf_read_download_chunk', { fileName, offset: 0, len: 4 }))
+      const firstKind = firstRaw.rejected ? 'rejected' : Object.prototype.toString.call(firstRaw.value)
+      const firstBytes = firstRaw.rejected ? null : toBytes(firstRaw.value)
+      const midRaw = await call(() => invoke('pf_read_download_chunk', { fileName, offset: 4, len: 5 }))
+      const midBytes = midRaw.rejected ? null : toBytes(midRaw.value)
+      const eofRaw = await call(() =>
+        invoke('pf_read_download_chunk', { fileName, offset: ${DOWNLOAD_TEST_BYTES.length + 10}, len: 4 }),
+      )
+      const eofBytes = eofRaw.rejected ? null : toBytes(eofRaw.value)
+      const removed = await call(() => invoke('pf_remove_download', { fileName }))
+      const afterRemoveInfo = await call(() => invoke('pf_download_info', { fileName }))
+      // 用纯 ASCII JSON 再经 btoa 生成元数据头（非 ASCII 会抛错），与前端 raw 上传形态一致
+      const assemblyMeta = btoa(
+        JSON.stringify({ job: ${JSON.stringify(ASSEMBLY_JOB)}, name: ${JSON.stringify(ASSEMBLY_CLIP_NAME)} }),
+      )
+      const upload = await call(() =>
+        invoke('pf_assembly_upload', new Uint8Array(${JSON.stringify([...ASSEMBLY_CLIP_BYTES])}), {
+          headers: { 'x-pf-assembly-meta': assemblyMeta },
+        }),
+      )
+      return {
+        info,
+        firstRejected: firstRaw.rejected,
+        firstError: firstRaw.error,
+        firstKind,
+        firstBytes: firstBytes ? Array.from(firstBytes) : null,
+        midRejected: midRaw.rejected,
+        midError: midRaw.error,
+        midBytes: midBytes ? Array.from(midBytes) : null,
+        eofRejected: eofRaw.rejected,
+        eofError: eofRaw.error,
+        eofBytes: eofBytes ? Array.from(eofBytes) : null,
+        removed,
+        afterRemoveInfo,
+        upload,
+      }
+    `)
+  } catch (e) {
+    positiveErr = String(e?.message ?? e)
+  }
+
+  const downloadTestPath = path.join(DATA_DIR, 'downloads', DOWNLOAD_TEST_NAME)
+  const firstChunkBytes = positive?.firstBytes ? Buffer.from(positive.firstBytes) : null
+  const midChunkBytes = positive?.midBytes ? Buffer.from(positive.midBytes) : null
+  const eofChunkBytes = positive?.eofBytes ? Buffer.from(positive.eofBytes) : null
+  const assemblyJobDir = path.join(DATA_DIR, 'exports', 'jobs', ASSEMBLY_JOB)
+  const assemblyClipPath = path.join(assemblyJobDir, 'clips', ASSEMBLY_CLIP_NAME)
+
+  check(
+    'pf_download_info 正向返回文件名与字节数',
+    positive?.info?.rejected === false &&
+      positive?.info?.value?.name === DOWNLOAD_TEST_NAME &&
+      positive?.info?.value?.bytes === DOWNLOAD_TEST_BYTES.length,
+    positiveErr ||
+      `value=${JSON.stringify(positive?.info?.value ?? null)} error=${String(positive?.info?.error ?? '').slice(0, 120)}`,
+  )
+  check(
+    'pf_read_download_chunk 裸字节首块（offset=0,len=4）与源字节一致',
+    positive?.firstRejected === false &&
+      firstChunkBytes !== null &&
+      firstChunkBytes.length === 4 &&
+      firstChunkBytes.equals(DOWNLOAD_TEST_BYTES.subarray(0, 4)),
+    positiveErr ||
+      `rejected=${String(positive?.firstRejected ?? 'ERR')} kind=${positive?.firstKind ?? 'null'} bytes=${firstChunkBytes ? firstChunkBytes.length : 'null'} error=${String(positive?.firstError ?? '').slice(0, 120)}`,
+  )
+  check(
+    'pf_read_download_chunk 中段读取（offset=4,len=5）与源字节一致',
+    positive?.midRejected === false &&
+      midChunkBytes !== null &&
+      midChunkBytes.length === 5 &&
+      midChunkBytes.equals(DOWNLOAD_TEST_BYTES.subarray(4, 9)),
+    positiveErr ||
+      `rejected=${String(positive?.midRejected ?? 'ERR')} bytes=${midChunkBytes ? midChunkBytes.length : 'null'} error=${String(positive?.midError ?? '').slice(0, 120)}`,
+  )
+  check(
+    'pf_read_download_chunk 越界 offset（fileSize+10）返回空字节',
+    positive?.eofRejected === false && eofChunkBytes !== null && eofChunkBytes.length === 0,
+    positiveErr ||
+      `rejected=${String(positive?.eofRejected ?? 'ERR')} bytes=${eofChunkBytes ? eofChunkBytes.length : 'null'} error=${String(positive?.eofError ?? '').slice(0, 120)}`,
+  )
+  check(
+    'pf_remove_download 正向删除返回 true 且文件已移除',
+    positive?.removed?.rejected === false && positive?.removed?.value === true && !fs.existsSync(downloadTestPath),
+    positiveErr ||
+      `value=${JSON.stringify(positive?.removed?.value ?? null)} exists=${fs.existsSync(downloadTestPath)} error=${String(positive?.removed?.error ?? '').slice(0, 120)}`,
+  )
+  check(
+    '删除后 pf_download_info 报「下载文件不存在」',
+    positive?.afterRemoveInfo?.rejected === true &&
+      /下载文件不存在/.test(String(positive?.afterRemoveInfo?.error ?? '')),
+    positiveErr ||
+      `rejected=${String(positive?.afterRemoveInfo?.rejected ?? 'ERR')} error=${String(positive?.afterRemoveInfo?.error ?? '').slice(0, 120)}`,
+  )
+  let uploadedClip = null
+  try {
+    uploadedClip = fs.existsSync(assemblyClipPath) ? fs.readFileSync(assemblyClipPath) : null
+  } catch {
+    uploadedClip = null
+  }
+  check(
+    'pf_assembly_upload raw 形态正向写入 clips/<name> 且内容字节一致',
+    positive?.upload?.rejected === false && uploadedClip !== null && uploadedClip.equals(ASSEMBLY_CLIP_BYTES),
+    positiveErr ||
+      `rejected=${String(positive?.upload?.rejected ?? 'ERR')} exists=${uploadedClip !== null} bytes=${uploadedClip ? uploadedClip.length : 'null'} error=${String(positive?.upload?.error ?? '').slice(0, 120)}`,
+  )
+  // 落盘校验必须在 cancel 之前（cancel 会清理该 job 临时目录）；随后单独调用 cancel 验证清理
+  let cancelAfterUpload = null
+  let cancelErr = ''
+  try {
+    cancelAfterUpload = await ev(`
+      try {
+        return {
+          rejected: false,
+          value: await window.__TAURI_INTERNALS__.invoke('pf_assembly_cancel', {
+            job: ${JSON.stringify(ASSEMBLY_JOB)},
+          }),
+          error: '',
+        }
+      } catch (e) {
+        return { rejected: true, value: undefined, error: String(e) }
+      }
+    `)
+  } catch (e) {
+    cancelErr = String(e?.message ?? e)
+  }
+  const jobDirAfterCancel = fs.existsSync(assemblyJobDir)
+  check(
+    'pf_assembly_cancel 无活跃进程返回 false 且清理临时 job 目录',
+    cancelAfterUpload?.rejected === false && cancelAfterUpload?.value === false && !jobDirAfterCancel,
+    cancelErr ||
+      `value=${JSON.stringify(cancelAfterUpload?.value ?? null)} jobDirExists=${jobDirAfterCancel} error=${String(cancelAfterUpload?.error ?? '').slice(0, 120)}`,
   )
 
   check('临时本地 HTTP 服务未被触达', ssrfHits === 0, `命中次数=${ssrfHits}`)
