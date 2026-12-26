@@ -44,11 +44,41 @@ const MIME_BY_EXT: Record<string, string> = {
   ogg: 'audio/ogg',
 }
 
-function extOf(name: string | undefined, mime: string | undefined): string {
+/** 资产扩展名规则：优先 MIME 映射，其次文件名后缀（≤5 位字母数字），否则 `bin` */
+export function assetExtension(name: string | undefined, mime: string | undefined): string {
   if (mime && EXT_BY_MIME[mime]) return EXT_BY_MIME[mime]
   const fromName = name?.split('.').pop()?.toLowerCase()
   if (fromName && /^[a-z0-9]{1,5}$/.test(fromName)) return fromName
   return 'bin'
+}
+
+/** 资产 MIME 规则：显式 MIME 优先，否则按文件名后缀查表，未知为 undefined */
+export function assetMime(name: string | undefined, mime: string | undefined): string | undefined {
+  if (mime) return mime
+  return name ? MIME_BY_EXT[assetExtension(name, undefined)] : undefined
+}
+
+/** 统一构造 `ProjectAsset` 记录（OPFS 路径/MIME/大小/meta 规则与 `saveProjectAsset` 同构） */
+export function buildProjectAsset(input: {
+  projectId: string
+  shotId?: string
+  kind: ProjectAsset['kind']
+  filename: string
+  mime?: string
+  size: number
+  name?: string
+}): ProjectAsset {
+  return {
+    id: input.filename.replace(/\.[^.]+$/, ''),
+    projectId: input.projectId,
+    shotId: input.shotId,
+    kind: input.kind,
+    uri: `opfs:/assets/${input.projectId}/${input.filename}`,
+    mime: input.mime,
+    size: input.size,
+    createdAt: Date.now(),
+    meta: { name: input.name ?? input.filename, size: input.size },
+  }
 }
 
 async function rootDir(create: boolean): Promise<FileSystemDirectoryHandle> {
@@ -59,7 +89,7 @@ async function rootDir(create: boolean): Promise<FileSystemDirectoryHandle> {
   return root.getDirectoryHandle(ROOT, { create })
 }
 
-async function projectDir(projectId: string, create: boolean): Promise<FileSystemDirectoryHandle> {
+export async function projectDir(projectId: string, create: boolean): Promise<FileSystemDirectoryHandle> {
   const root = await rootDir(create)
   const assets = await root.getDirectoryHandle(ASSETS, { create })
   return assets.getDirectoryHandle(projectId, { create })
@@ -84,25 +114,23 @@ export async function saveProjectAsset(input: {
   if (input.file.size > MAX_ASSET_BYTES) {
     throw new Error(`文件超过 ${Math.round(MAX_ASSET_BYTES / 1024 / 1024)}MB 上限`)
   }
-  const mime = input.file.type || (input.name ? MIME_BY_EXT[extOf(input.name, undefined)] : undefined)
-  const filename = `${uid('ast_')}.${extOf(input.name, mime)}`
+  const mime = assetMime(input.name, input.file.type || undefined)
+  const filename = `${uid('ast_')}.${assetExtension(input.name, mime)}`
   const dir = await projectDir(input.projectId, true)
   const handle = await dir.getFileHandle(filename, { create: true })
   const writable = await handle.createWritable()
   await writable.write(input.file)
   await writable.close()
 
-  const asset: ProjectAsset = {
-    id: filename.replace(/\.[^.]+$/, ''),
+  const asset = buildProjectAsset({
     projectId: input.projectId,
     shotId: input.shotId,
     kind: input.kind,
-    uri: `opfs:/assets/${input.projectId}/${filename}`,
+    filename,
     mime,
     size: input.file.size,
-    createdAt: Date.now(),
-    meta: { name: input.name ?? filename, size: input.file.size },
-  }
+    name: input.name,
+  })
   await db.assets.put(asset)
   return asset
 }

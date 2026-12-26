@@ -14,7 +14,7 @@
 //! - 取消复用 `pf_fetch` 的取消表：前端 `invoke('pf_abort', { requestId })` 即可打断流式下载。
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -32,6 +32,8 @@ use crate::secrets::{portable_data_dir, redact_secrets};
 
 /// 单文件硬上限：1 GiB（`max_bytes` 只能收窄，不能超过）。
 pub(crate) const MAX_STREAM_BYTES: u64 = 1024 * 1024 * 1024;
+/// 分块读取单次最大字节数：8MB（`pf_read_download_chunk` 的 `len` 上限，超过直接拒绝）。
+pub(crate) const MAX_READ_CHUNK_BYTES: u32 = 8 * 1024 * 1024;
 /// 文件名最大长度（与前端 `isValidDownloadName` 一致）。
 pub(crate) const MAX_FILE_NAME_LEN: usize = 80;
 /// 返回错误文本的最大字符数（先脱敏再截断）。
@@ -497,6 +499,161 @@ async fn run_stream(args: StreamFetchArgs, data_dir: &Path) -> Result<StreamFetc
         });
     }
     Err("重定向次数过多".to_string())
+}
+
+/// `pf_download_info` 返回：仅文件名与字节数（不返回本机绝对路径，最小化信息暴露）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadFileInfo {
+    pub name: String,
+    pub bytes: u64,
+}
+
+/* ---------------- `<data>/downloads/` 已落盘文件读取/清理（生成资产管线） ---------------- */
+
+/// 校验并解析 `<data>/downloads/` 真实目录（不创建）；目录不存在返回 `Ok(None)`。
+/// 与 `prepare_downloads_dir` 同口径：拒绝符号链接/普通文件占位与 canonicalize 穿越。
+fn resolve_existing_downloads_dir(data_dir: &Path) -> Result<Option<PathBuf>, String> {
+    let downloads = data_dir.join("downloads");
+    match fs::symlink_metadata(&downloads) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(md) if md.file_type().is_symlink() || !md.is_dir() => {
+            return Err("下载目录校验失败（疑似符号链接或非目录）".to_string())
+        }
+        Ok(_) => {}
+        Err(e) => return Err(format!("检查下载目录失败：{e}")),
+    }
+    let data_real = fs::canonicalize(data_dir).map_err(|e| format!("解析应用数据目录失败：{e}"))?;
+    let dir_real = fs::canonicalize(&downloads).map_err(|e| format!("解析下载目录失败：{e}"))?;
+    if dir_real != data_real.join("downloads") || !dir_real.is_dir() {
+        return Err("下载目录校验失败（疑似路径穿越或符号链接）".to_string());
+    }
+    Ok(Some(dir_real))
+}
+
+/// 定位 `<data>/downloads/<file_name>` 已存在的普通文件（不跟随符号链接）。
+/// 文件名白名单校验；目录缺失/文件不存在返回 `Ok(None)`；符号链接/非普通文件/穿越一律报错。
+fn resolve_existing_download_file(
+    data_dir: &Path,
+    file_name: &str,
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    validate_download_file_name(file_name)?;
+    let Some(dir_real) = resolve_existing_downloads_dir(data_dir)? else {
+        return Ok(None);
+    };
+    let target = dir_real.join(file_name);
+    match fs::symlink_metadata(&target) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
+            return Err("下载文件校验失败（疑似符号链接或非普通文件）".to_string())
+        }
+        Ok(_) => {}
+        Err(e) => return Err(format!("检查下载文件失败：{e}")),
+    }
+    let file_real = match fs::canonicalize(&target) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("解析下载文件失败：{e}")),
+    };
+    if file_real.parent() != Some(dir_real.as_path()) {
+        return Err("下载文件校验失败（疑似路径穿越或符号链接）".to_string());
+    }
+    Ok(Some((dir_real, file_real)))
+}
+
+/// 可注入数据目录的核心：读取下载文件信息（只返回 name/bytes）。
+pub(crate) fn download_info_in_dir(
+    file_name: &str,
+    data_dir: &Path,
+) -> Result<DownloadFileInfo, String> {
+    let Some((_, target)) = resolve_existing_download_file(data_dir, file_name)? else {
+        return Err("下载文件不存在".to_string());
+    };
+    let file = File::open(&target).map_err(|e| format!("打开下载文件失败：{e}"))?;
+    let md = file
+        .metadata()
+        .map_err(|e| format!("读取下载文件信息失败：{e}"))?;
+    if !md.is_file() {
+        return Err("下载文件校验失败（疑似非普通文件）".to_string());
+    }
+    Ok(DownloadFileInfo {
+        name: file_name.to_string(),
+        bytes: md.len(),
+    })
+}
+
+/// 可注入数据目录的核心：按 `offset`/`len` 分块读取下载文件。
+/// `len` 上限 8MB（超过直接拒绝）；`len == 0`、`offset >= size` 或越界均返回空字节（EOF）。
+pub(crate) fn read_download_chunk_in_dir(
+    file_name: &str,
+    offset: u64,
+    len: u32,
+    data_dir: &Path,
+) -> Result<Vec<u8>, String> {
+    if len > MAX_READ_CHUNK_BYTES {
+        return Err(format!(
+            "单次读取长度超过上限（{} 字节）",
+            MAX_READ_CHUNK_BYTES
+        ));
+    }
+    let Some((_, target)) = resolve_existing_download_file(data_dir, file_name)? else {
+        return Err("下载文件不存在".to_string());
+    };
+    let mut file = File::open(&target).map_err(|e| format!("打开下载文件失败：{e}"))?;
+    let size = file
+        .metadata()
+        .map_err(|e| format!("读取下载文件信息失败：{e}"))?
+        .len();
+    if len == 0 || offset >= size {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("定位下载文件失败：{e}"))?;
+    let to_read = (size - offset).min(u64::from(len));
+    let mut buf = Vec::with_capacity(to_read as usize);
+    file.take(to_read)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("读取下载文件失败：{e}"))?;
+    Ok(buf)
+}
+
+/// 可注入数据目录的核心：删除指定下载文件；不存在返回 `Ok(false)`。
+pub(crate) fn remove_download_in_dir(file_name: &str, data_dir: &Path) -> Result<bool, String> {
+    let Some((_, target)) = resolve_existing_download_file(data_dir, file_name)? else {
+        return Ok(false);
+    };
+    match fs::remove_file(&target) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("删除下载文件失败：{e}")),
+    }
+}
+
+/// 桌面端命令：查询 `<data>/downloads/<file_name>` 的名称与字节数（不返回路径）。
+#[tauri::command]
+pub fn pf_download_info(file_name: String) -> Result<DownloadFileInfo, String> {
+    let data_dir = portable_data_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
+    download_info_in_dir(&file_name, &data_dir).map_err(|e| sanitize_stream_error(&e))
+}
+
+/// 桌面端命令：分块读取 `<data>/downloads/<file_name>`（裸字节原始响应，单次 ≤8MB）。
+#[tauri::command]
+pub fn pf_read_download_chunk(
+    file_name: String,
+    offset: u64,
+    len: u32,
+) -> Result<tauri::ipc::Response, String> {
+    let data_dir = portable_data_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
+    let bytes = read_download_chunk_in_dir(&file_name, offset, len, &data_dir)
+        .map_err(|e| sanitize_stream_error(&e))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// 桌面端命令：删除 `<data>/downloads/<file_name>`；不存在返回 `false`。
+#[tauri::command]
+pub fn pf_remove_download(file_name: String) -> Result<bool, String> {
+    let data_dir = portable_data_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
+    remove_download_in_dir(&file_name, &data_dir).map_err(|e| sanitize_stream_error(&e))
 }
 
 #[cfg(test)]
@@ -1128,6 +1285,211 @@ mod tests {
             .unwrap_err();
             assert!(err.contains("下载目录校验失败"), "{err}");
             assert_eq!(fs::read(&downloads).unwrap(), b"occupied");
+        }
+    }
+
+    fn write_download(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let downloads = dir.join("downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        let p = downloads.join(name);
+        fs::write(&p, bytes).unwrap();
+        p
+    }
+
+    #[test]
+    fn download_info_and_chunk_read_roundtrip() {
+        let dir = TempDir::new("dl-read");
+        let body: Vec<u8> = (0..20_000).map(|i| (i % 253) as u8).collect();
+        write_download(dir.path(), "clip.bin", &body);
+
+        let info = download_info_in_dir("clip.bin", dir.path()).unwrap();
+        assert_eq!(info.name, "clip.bin");
+        assert_eq!(info.bytes, body.len() as u64);
+
+        let mut joined: Vec<u8> = Vec::new();
+        let mut offset: u64 = 0;
+        loop {
+            let chunk = read_download_chunk_in_dir("clip.bin", offset, 7000, dir.path()).unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            offset += chunk.len() as u64;
+            joined.extend_from_slice(&chunk);
+        }
+        assert_eq!(joined, body);
+        assert_eq!(offset, body.len() as u64);
+
+        // EOF / 越界 / 0 长均返回空字节，不报错
+        assert!(
+            read_download_chunk_in_dir("clip.bin", offset, 7000, dir.path())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            read_download_chunk_in_dir("clip.bin", offset + 10_000, 7000, dir.path())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(read_download_chunk_in_dir("clip.bin", 0, 0, dir.path())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn read_chunk_max_len_boundary_and_over_limit_rejected() {
+        let dir = TempDir::new("dl-chunk-max");
+        let size = MAX_READ_CHUNK_BYTES as usize + 17;
+        let body: Vec<u8> = (0..size).map(|i| (i % 241) as u8).collect();
+        write_download(dir.path(), "big.bin", &body);
+
+        let first =
+            read_download_chunk_in_dir("big.bin", 0, MAX_READ_CHUNK_BYTES, dir.path()).unwrap();
+        assert_eq!(first.len(), MAX_READ_CHUNK_BYTES as usize);
+        let second = read_download_chunk_in_dir(
+            "big.bin",
+            u64::from(MAX_READ_CHUNK_BYTES),
+            MAX_READ_CHUNK_BYTES,
+            dir.path(),
+        )
+        .unwrap();
+        assert_eq!(second.len(), 17);
+        let mut joined = first;
+        joined.extend_from_slice(&second);
+        assert_eq!(joined, body);
+
+        let err = read_download_chunk_in_dir("big.bin", 0, MAX_READ_CHUNK_BYTES + 1, dir.path())
+            .unwrap_err();
+        assert!(err.contains("单次读取长度超过上限"), "{err}");
+    }
+
+    #[test]
+    fn download_helpers_reject_invalid_names_missing_and_traversal() {
+        let dir = TempDir::new("dl-invalid");
+        let body = b"ok";
+        write_download(dir.path(), "ok.bin", body);
+
+        let too_long = format!("{}.bin", "a".repeat(78));
+        for bad in [
+            "",
+            ".hidden",
+            "..",
+            "a..bin",
+            "../ok.bin",
+            "sub/ok.bin",
+            "sub\\ok.bin",
+            "中文.bin",
+            too_long.as_str(),
+        ] {
+            assert!(
+                download_info_in_dir(bad, dir.path())
+                    .unwrap_err()
+                    .contains("文件名非法"),
+                "info {bad:?}"
+            );
+            assert!(
+                read_download_chunk_in_dir(bad, 0, 16, dir.path())
+                    .unwrap_err()
+                    .contains("文件名非法"),
+                "read {bad:?}"
+            );
+            assert!(
+                remove_download_in_dir(bad, dir.path())
+                    .unwrap_err()
+                    .contains("文件名非法"),
+                "remove {bad:?}"
+            );
+        }
+
+        assert!(download_info_in_dir("missing.bin", dir.path())
+            .unwrap_err()
+            .contains("不存在"));
+        assert!(read_download_chunk_in_dir("missing.bin", 0, 16, dir.path())
+            .unwrap_err()
+            .contains("不存在"));
+        assert!(!remove_download_in_dir("missing.bin", dir.path()).unwrap());
+        assert_eq!(
+            fs::read(dir.path().join("downloads").join("ok.bin")).unwrap(),
+            body
+        );
+
+        // 下载目录不存在：info/read 报不存在，remove 返回 false（不创建目录）
+        let empty = TempDir::new("dl-nodir");
+        assert!(download_info_in_dir("ok.bin", empty.path())
+            .unwrap_err()
+            .contains("不存在"));
+        assert!(read_download_chunk_in_dir("ok.bin", 0, 16, empty.path())
+            .unwrap_err()
+            .contains("不存在"));
+        assert!(!remove_download_in_dir("ok.bin", empty.path()).unwrap());
+        assert!(!empty.path().join("downloads").exists());
+    }
+
+    #[test]
+    fn remove_download_deletes_file_and_missing_returns_false() {
+        let dir = TempDir::new("dl-remove");
+        let path = write_download(dir.path(), "temp.mp4", b"0123456789");
+        assert!(remove_download_in_dir("temp.mp4", dir.path()).unwrap());
+        assert!(!path.exists());
+        assert!(!remove_download_in_dir("temp.mp4", dir.path()).unwrap());
+        assert!(download_info_in_dir("temp.mp4", dir.path())
+            .unwrap_err()
+            .contains("不存在"));
+    }
+
+    #[test]
+    fn downloads_dir_occupied_by_regular_file_is_rejected_for_read_and_remove() {
+        let dir = TempDir::new("dl-dir-file");
+        fs::write(dir.path().join("downloads"), b"occupied").unwrap();
+        for err in [
+            download_info_in_dir("a.bin", dir.path()).unwrap_err(),
+            read_download_chunk_in_dir("a.bin", 0, 16, dir.path()).unwrap_err(),
+            remove_download_in_dir("a.bin", dir.path()).unwrap_err(),
+        ] {
+            assert!(err.contains("下载目录校验失败"), "{err}");
+        }
+        assert_eq!(fs::read(dir.path().join("downloads")).unwrap(), b"occupied");
+    }
+
+    #[test]
+    fn symlink_download_file_is_rejected_and_target_untouched() {
+        #[cfg(unix)]
+        {
+            let dir = TempDir::new("dl-symlink-file");
+            let outside = TempDir::new("dl-outside");
+            let secret = outside.path().join("secret.bin");
+            fs::write(&secret, b"outside-secret").unwrap();
+            let downloads = dir.path().join("downloads");
+            fs::create_dir_all(&downloads).unwrap();
+            std::os::unix::fs::symlink(&secret, downloads.join("link.bin")).unwrap();
+
+            assert!(download_info_in_dir("link.bin", dir.path())
+                .unwrap_err()
+                .contains("下载文件校验失败"));
+            assert!(read_download_chunk_in_dir("link.bin", 0, 16, dir.path())
+                .unwrap_err()
+                .contains("下载文件校验失败"));
+            assert!(remove_download_in_dir("link.bin", dir.path())
+                .unwrap_err()
+                .contains("下载文件校验失败"));
+            assert_eq!(fs::read(&secret).unwrap(), b"outside-secret");
+            assert!(downloads.join("link.bin").symlink_metadata().is_ok());
+        }
+        #[cfg(windows)]
+        {
+            // Windows 创建符号链接需额外权限：改为验证目录项（非普通文件）被拒绝
+            let dir = TempDir::new("dl-nonfile");
+            let downloads = dir.path().join("downloads");
+            fs::create_dir_all(downloads.join("dir.bin")).unwrap();
+            assert!(download_info_in_dir("dir.bin", dir.path())
+                .unwrap_err()
+                .contains("下载文件校验失败"));
+            assert!(read_download_chunk_in_dir("dir.bin", 0, 16, dir.path())
+                .unwrap_err()
+                .contains("下载文件校验失败"));
+            assert!(remove_download_in_dir("dir.bin", dir.path())
+                .unwrap_err()
+                .contains("下载文件校验失败"));
+            assert!(downloads.join("dir.bin").is_dir());
         }
     }
 }

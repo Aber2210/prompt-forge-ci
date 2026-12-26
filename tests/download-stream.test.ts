@@ -2,9 +2,14 @@ import { createElement } from 'react'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
+  DOWNLOAD_CHUNK_BYTES,
+  downloadFileInfo,
   isPrivateOrLocalHost,
   isValidDownloadName,
+  normalizeDownloadChunk,
   pickFileNameFromUrl,
+  readDownloadChunk,
+  removeDownloadFile,
   sanitizeDownloadFileName,
   STREAM_CANCELED_ERROR,
   streamDownloadToDisk,
@@ -277,6 +282,94 @@ describe('streamDownloadToDisk 封装', () => {
     expect(res.ok).toBe(true)
     expect(calls.map((c) => c.cmd)).toEqual(['pf_set_allowed_hosts', 'pf_fetch_stream'])
     expect(calls[0].args).toEqual({ hosts: ['127.0.0.1'] })
+  })
+})
+
+describe('已落盘下载文件分块读取 / 清理封装', () => {
+  it('normalizeDownloadChunk 兼容 ArrayBuffer / ArrayBufferView / number[] 并拒绝非法形态', () => {
+    expect([...normalizeDownloadChunk(new Uint8Array([1, 2, 3]).buffer)]).toEqual([1, 2, 3])
+    const whole = new Uint8Array([9, 4, 5, 6, 9])
+    const view = new Uint8Array(whole.buffer, 1, 3)
+    const fromView = normalizeDownloadChunk(view)
+    expect([...fromView]).toEqual([4, 5, 6])
+    expect(fromView.buffer).not.toBe(whole.buffer)
+    fromView[0] = 99
+    expect(whole[1]).toBe(4)
+    expect([...normalizeDownloadChunk([7, 8])]).toEqual([7, 8])
+    expect([...normalizeDownloadChunk(new Uint8Array(0))]).toEqual([])
+    for (const bad of [null, undefined, 'x', { length: 1 }, [256], [-1], [1.5], ['1']]) {
+      expect(() => normalizeDownloadChunk(bad), String(bad)).toThrow('下载分块返回格式非法')
+    }
+  })
+
+  it('info / chunk / remove：调用对应命令、默认 8MB 分块并透传 Rust 错误原文', async () => {
+    const invoke = vi.fn(async (cmd: string) => {
+      if (cmd === 'pf_download_info') return { name: 'tmp.bin', bytes: 12 }
+      if (cmd === 'pf_read_download_chunk') return new Uint8Array([3, 4, 5, 6])
+      if (cmd === 'pf_remove_download') return true
+      throw new Error(`unexpected ${cmd}`)
+    })
+    await expect(downloadFileInfo('tmp.bin', { invoke })).resolves.toEqual({ name: 'tmp.bin', bytes: 12 })
+    expect(invoke).toHaveBeenLastCalledWith('pf_download_info', { fileName: 'tmp.bin' })
+
+    const chunk = await readDownloadChunk('tmp.bin', 2, 4, { invoke })
+    expect([...chunk]).toEqual([3, 4, 5, 6])
+    expect(invoke).toHaveBeenLastCalledWith('pf_read_download_chunk', {
+      fileName: 'tmp.bin',
+      offset: 2,
+      len: 4,
+    })
+
+    await readDownloadChunk('tmp.bin', 0, undefined, { invoke })
+    expect(invoke).toHaveBeenLastCalledWith('pf_read_download_chunk', {
+      fileName: 'tmp.bin',
+      offset: 0,
+      len: DOWNLOAD_CHUNK_BYTES,
+    })
+
+    await expect(removeDownloadFile('tmp.bin', { invoke })).resolves.toBe(true)
+    expect(invoke).toHaveBeenLastCalledWith('pf_remove_download', { fileName: 'tmp.bin' })
+
+    await expect(
+      downloadFileInfo('a.bin', {
+        invoke: async () => {
+          throw '下载文件不存在'
+        },
+      }),
+    ).rejects.toThrow('下载文件不存在')
+    await expect(
+      readDownloadChunk('a.bin', 0, 4, {
+        invoke: async () => {
+          throw '单次读取长度超过上限（8388608 字节）'
+        },
+      }),
+    ).rejects.toThrow('单次读取长度超过上限')
+  })
+
+  it('参数/返回形态校验与非桌面端拒绝（不触发 IPC）', async () => {
+    const invoke = vi.fn(async () => 'unused')
+    await expect(downloadFileInfo('a.bin', { isTauri: false, invoke })).rejects.toThrow('仅桌面版支持下载到本地')
+    await expect(readDownloadChunk('a.bin', 0, 1, { isTauri: false, invoke })).rejects.toThrow('仅桌面版支持下载到本地')
+    await expect(removeDownloadFile('a.bin', { isTauri: false, invoke })).rejects.toThrow('仅桌面版支持下载到本地')
+    await expect(downloadFileInfo('../x', { invoke })).rejects.toThrow('下载文件名非法')
+    await expect(readDownloadChunk('a/b', 0, 4, { invoke })).rejects.toThrow('下载文件名非法')
+    await expect(readDownloadChunk('a.bin', -1, 4, { invoke })).rejects.toThrow('偏移')
+    await expect(readDownloadChunk('a.bin', 1.5, 4, { invoke })).rejects.toThrow('偏移')
+    await expect(readDownloadChunk('a.bin', 0, DOWNLOAD_CHUNK_BYTES + 1, { invoke })).rejects.toThrow('单次读取长度')
+    await expect(readDownloadChunk('a.bin', 0, -1, { invoke })).rejects.toThrow('单次读取长度')
+    await expect(removeDownloadFile('a..b', { invoke })).rejects.toThrow('下载文件名非法')
+    expect(invoke).not.toHaveBeenCalled()
+
+    await expect(downloadFileInfo('a.bin', { invoke: async () => ({ name: 'b.bin', bytes: 1 }) })).rejects.toThrow(
+      '下载信息返回格式非法',
+    )
+    await expect(downloadFileInfo('a.bin', { invoke: async () => ({ name: 'a.bin', bytes: -1 }) })).rejects.toThrow(
+      '下载信息返回格式非法',
+    )
+    await expect(readDownloadChunk('a.bin', 0, 4, { invoke: async () => 'bad' })).rejects.toThrow(
+      '下载分块返回格式非法',
+    )
+    await expect(removeDownloadFile('a.bin', { invoke: async () => 'yes' })).rejects.toThrow('删除下载文件返回格式非法')
   })
 })
 

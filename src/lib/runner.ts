@@ -24,6 +24,9 @@ import {
 } from './generation.ts'
 import { loadProviderStore, resolveProviders } from './providers.ts'
 import { saveProjectAsset, readProjectAsset, MAX_ASSET_BYTES } from './assets.ts'
+import { saveProjectAssetFromDownload } from './asset-stream.ts'
+import { streamDownloadToDisk } from './download-stream.ts'
+import { IS_TAURI } from './platform.ts'
 import { updateShot } from './studio.ts'
 import { createInFlightRegistry } from './inflight.ts'
 import { originOfUrl, providerTokenRef } from './secret-vault.ts'
@@ -401,6 +404,75 @@ async function replyToBlob(
   return reply.mime ? new Blob([blob], { type: reply.mime }) : blob
 }
 
+/** 桌面端 `reply.url` 生成资产：先 `pf_fetch_stream` 落盘 `<data>/downloads/`，再分块写入 OPFS。 */
+async function streamReplyToAsset(
+  cfg: StudioProvider,
+  reply: Extract<GenerationReply, { kind: 'asset' }> & { url: string },
+  meta: { projectId: string; shotId: string; kind: GenerationKind; runId: string },
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ProjectAsset> {
+  const timeout = AbortSignal.timeout(timeoutMs)
+  const sig = signal ? AbortSignal.any([timeout, signal]) : timeout
+  await allowHostForTrustedEndpoint(cfg.endpoint)
+  const auth = authFor(cfg, reply.url)
+  const seed = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  const fileName = `gen-${meta.runId}-${meta.kind}-${seed}`
+  const downloaded = await streamDownloadToDisk({
+    url: reply.url,
+    ...(auth.headers ? { headers: auth.headers } : {}),
+    ...(auth.authRefs?.length ? { authRefs: auth.authRefs } : {}),
+    fileName,
+    maxBytes: MAX_ASSET_BYTES,
+    signal: sig,
+  })
+  if (!downloaded.ok) {
+    if (signal?.aborted) throw new GenerationCanceledError()
+    if (downloaded.canceled || timeout.aborted) throw new Error('下载生成结果超时')
+    throw new Error(downloaded.error || '下载生成结果失败')
+  }
+  if (signal?.aborted) throw new GenerationCanceledError()
+  try {
+    return await saveProjectAssetFromDownload({
+      projectId: meta.projectId,
+      shotId: meta.shotId,
+      kind: meta.kind,
+      downloadName: downloaded.fileName,
+      mime: reply.mime,
+      name: `${meta.shotId}-${meta.kind}`,
+      signal: sig,
+    })
+  } catch (e) {
+    if (signal?.aborted) throw new GenerationCanceledError()
+    if (timeout.aborted || (e instanceof Error && e.name === 'AbortError')) {
+      throw new Error('下载生成结果超时', { cause: e })
+    }
+    throw e
+  }
+}
+
+/** 生成资产统一入口：桌面 Tauri + 远程 `url` 走流式落盘分块写入，其余保持 `replyToBlob` + `saveProjectAsset` */
+async function saveReplyAsAsset(
+  cfg: StudioProvider,
+  reply: Extract<GenerationReply, { kind: 'asset' }>,
+  meta: { projectId: string; shotId: string; kind: GenerationKind; runId: string },
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<ProjectAsset> {
+  if (reply.url && !reply.dataUrl && !reply.base64 && IS_TAURI) {
+    return streamReplyToAsset(cfg, { ...reply, url: reply.url }, meta, timeoutMs, signal)
+  }
+  const blob = await replyToBlob(cfg, reply, timeoutMs, signal)
+  if (signal?.aborted) throw new GenerationCanceledError()
+  return saveProjectAsset({
+    projectId: meta.projectId,
+    shotId: meta.shotId,
+    kind: meta.kind,
+    file: blob,
+    name: `${meta.shotId}-${meta.kind}`,
+  })
+}
+
 /**
  * 生成单个镜头。成功返回 ok 的 run；失败会写入 failed run 后抛出。
  * 调用方负责 toast / 刷新；这里不做 UI 副作用。
@@ -501,15 +573,14 @@ export async function runShot(
         })
         if (opts.signal?.aborted) throw new GenerationCanceledError()
 
-        const blob = await replyToBlob(cfg, reply, cfg.timeoutMs, opts.signal)
+        const asset = await saveReplyAsAsset(
+          cfg,
+          reply,
+          { projectId, shotId, kind, runId: run.id },
+          cfg.timeoutMs,
+          opts.signal,
+        )
         if (opts.signal?.aborted) throw new GenerationCanceledError()
-        const asset = await saveProjectAsset({
-          projectId,
-          shotId,
-          kind,
-          file: blob,
-          name: `${shotId}-${kind}`,
-        })
 
         const finishedAt = Date.now()
         const ok: ShotRun = {

@@ -403,13 +403,14 @@ check(
 )
 
 check(
-  'lib：defaultConfig 默认值 / 夹紧 / 覆盖（8191、sora-2、50MB≤64MB、30min TTL、200–60000 pollMs）',
+  'lib：defaultConfig 默认值 / 夹紧 / 覆盖（8191、sora-2、100MB≤200MB 硬上限、30min TTL、200–60000 pollMs）',
   (() => {
     const d = defaultConfig(configFromEnv({}))
+    const accepted100 = defaultConfig(configFromEnv({ PF_CLOUD_VIDEO_MAX_BYTES: String(100 * 1024 * 1024) }))
     const clamped = defaultConfig(
       configFromEnv({
         PF_CLOUD_VIDEO_POLL_MS: '10',
-        PF_CLOUD_VIDEO_MAX_BYTES: String(200 * 1024 * 1024),
+        PF_CLOUD_VIDEO_MAX_BYTES: String(999 * 1024 * 1024),
         PF_CLOUD_VIDEO_TIMEOUT_MS: '99999999',
         PF_CLOUD_VIDEO_JOB_TTL_MS: '1',
         PF_CLOUD_VIDEO_MAX_JOBS: '-5',
@@ -444,7 +445,9 @@ check(
       d.model === 'sora-2' &&
       d.timeoutMs === 120_000 &&
       d.pollMs === 2000 &&
-      d.maxVideoBytes === 50 * 1024 * 1024 &&
+      d.maxVideoBytes === 100 * 1024 * 1024 &&
+      MAX_VIDEO_BYTES_HARD_LIMIT === 200 * 1024 * 1024 &&
+      accepted100.maxVideoBytes === 100 * 1024 * 1024 &&
       d.jobTtlMs === 30 * 60 * 1000 &&
       d.maxJobs === 32 &&
       d.maxPending === 8 &&

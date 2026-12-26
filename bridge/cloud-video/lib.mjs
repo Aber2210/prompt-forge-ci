@@ -16,8 +16,12 @@ export const MAX_PROMPT_CHARS = 4000
 export const MAX_BODY_BYTES = 1024 * 1024
 /** 仅支持片段；关键帧由 server 明确拒绝 */
 export const CAPABILITIES = ['clip']
-/** 适配桌面 pf_fetch 单响应 64MB 硬上限：桥接保存的视频字节不得超过它 */
-export const MAX_VIDEO_BYTES_HARD_LIMIT = 64 * 1024 * 1024
+/**
+ * 单视频字节硬上限：与前端 OPFS 单资产上限（MAX_ASSET_BYTES=200MB）一致。
+ * 桌面端 runner 经 `pf_fetch_stream` 流式落盘到 `<data>/downloads/` 后再分块写入 OPFS（不受 64MB 单响应限制）；
+ * 浏览器端仍经 fetch 读入内存，同样受 200MB 上限约束。
+ */
+export const MAX_VIDEO_BYTES_HARD_LIMIT = 200 * 1024 * 1024
 /** 宽高比 → 上游 size 的参考值（实际可用值以账户/厂商为准） */
 export const VIDEO_SIZES = Object.freeze({
   landscape: '1280x720',

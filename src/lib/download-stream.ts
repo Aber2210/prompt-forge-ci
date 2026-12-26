@@ -21,6 +21,11 @@ export const STREAM_CANCELED_ERROR = '已取消'
 const RUST_CANCELED_ERR = 'PF_FETCH_CANCELED'
 const MAX_FILE_NAME_LEN = 80
 const FALLBACK_FILE_NAME = 'download.bin'
+/** 下载文件名白名单错误文案（Rust `validate_download_file_name` 同口径） */
+const INVALID_FILE_NAME_ERROR =
+  '下载文件名非法（仅允许 1–80 位字母、数字、点、下划线、连字符，且不得以点开头/结尾或包含 ..）'
+/** 分块读取单次最大字节数（与 Rust `MAX_READ_CHUNK_BYTES` 一致） */
+export const DOWNLOAD_CHUNK_BYTES = 8 * 1024 * 1024
 
 export type StreamHeaderPair = [string, string]
 
@@ -195,10 +200,7 @@ export async function streamDownloadToDisk(
   }
 
   if (input.fileName !== undefined && !isValidDownloadName(input.fileName)) {
-    return {
-      ok: false,
-      error: '下载文件名非法（仅允许 1–80 位字母、数字、点、下划线、连字符，且不得以点开头/结尾或包含 ..）',
-    }
+    return { ok: false, error: INVALID_FILE_NAME_ERROR }
   }
   if (input.maxBytes !== undefined && (!Number.isInteger(input.maxBytes) || input.maxBytes <= 0)) {
     return { ok: false, error: '下载大小上限必须为正整数' }
@@ -260,4 +262,99 @@ export async function streamDownloadToDisk(
     settled = true
     signal?.removeEventListener('abort', onAbort)
   }
+}
+
+/* ---------------- 已落盘下载文件的分块读取 / 清理（生成资产管线） ---------------- */
+
+export interface DownloadFileInfo {
+  name: string
+  bytes: number
+}
+
+/**
+ * 把 `pf_read_download_chunk` 的原始响应归一化为独立 `Uint8Array`（可安全作为 OPFS 写入块）。
+ * 兼容 ArrayBuffer / ArrayBufferView（Uint8Array、Node Buffer 等）/ number[]；其它形态报错。
+ */
+export function normalizeDownloadChunk(raw: unknown): Uint8Array<ArrayBuffer> {
+  if (raw instanceof ArrayBuffer) {
+    const out = new Uint8Array(raw.byteLength)
+    out.set(new Uint8Array(raw))
+    return out
+  }
+  if (ArrayBuffer.isView(raw)) {
+    const view = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+    const out = new Uint8Array(view.byteLength)
+    out.set(view)
+    return out
+  }
+  if (Array.isArray(raw) && raw.every((v) => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 255)) {
+    return Uint8Array.from(raw as number[])
+  }
+  throw new Error('下载分块返回格式非法')
+}
+
+async function callDownloadInvoke(invoke: StreamInvoke, cmd: string, args: Record<string, unknown>): Promise<unknown> {
+  try {
+    return await invoke(cmd, args)
+  } catch (e) {
+    throw new Error(errorMessage(e) || '下载操作失败', { cause: e })
+  }
+}
+
+function resolveDownloadInvoke(deps: StreamDownloadDeps): StreamInvoke {
+  const isTauri = deps.isTauri ?? IS_TAURI
+  if (!isTauri) throw new Error('仅桌面版支持下载到本地')
+  return (deps.invoke ?? defaultInvoke) as StreamInvoke
+}
+
+/** 查询 `<data>/downloads/` 中临时下载文件的名称与字节数（仅桌面 Tauri；错误保留 Rust 原文） */
+export async function downloadFileInfo(fileName: string, deps: StreamDownloadDeps = {}): Promise<DownloadFileInfo> {
+  const invoke = resolveDownloadInvoke(deps)
+  if (!isValidDownloadName(fileName)) throw new Error(INVALID_FILE_NAME_ERROR)
+  const raw = await callDownloadInvoke(invoke, 'pf_download_info', { fileName })
+  if (!raw || typeof raw !== 'object') throw new Error('下载信息返回格式非法')
+  const info = raw as { name?: unknown; bytes?: unknown }
+  if (
+    typeof info.name !== 'string' ||
+    info.name !== fileName ||
+    typeof info.bytes !== 'number' ||
+    !Number.isInteger(info.bytes) ||
+    info.bytes < 0
+  ) {
+    throw new Error('下载信息返回格式非法')
+  }
+  return { name: info.name, bytes: info.bytes }
+}
+
+/**
+ * 分块读取 `<data>/downloads/<fileName>`（`offset` 起最多 `len` 字节，`len` 默认 8MB 且不得超过）。
+ * 返回空字节表示 EOF；仅桌面 Tauri；错误保留 Rust 原文。
+ */
+export async function readDownloadChunk(
+  fileName: string,
+  offset: number,
+  len: number = DOWNLOAD_CHUNK_BYTES,
+  deps: StreamDownloadDeps = {},
+): Promise<Uint8Array<ArrayBuffer>> {
+  const invoke = resolveDownloadInvoke(deps)
+  if (!isValidDownloadName(fileName)) throw new Error(INVALID_FILE_NAME_ERROR)
+  if (!Number.isInteger(offset) || offset < 0) throw new Error('下载读取偏移必须为非负整数')
+  if (!Number.isInteger(len) || len < 0 || len > DOWNLOAD_CHUNK_BYTES) {
+    throw new Error(`单次读取长度必须为 0–${DOWNLOAD_CHUNK_BYTES} 的整数`)
+  }
+  const raw = await callDownloadInvoke(invoke, 'pf_read_download_chunk', { fileName, offset, len })
+  try {
+    return normalizeDownloadChunk(raw)
+  } catch (e) {
+    throw new Error(errorMessage(e) || '下载分块返回格式非法', { cause: e })
+  }
+}
+
+/** 删除 `<data>/downloads/<fileName>`（不存在返回 false；仅桌面 Tauri；错误保留 Rust 原文） */
+export async function removeDownloadFile(fileName: string, deps: StreamDownloadDeps = {}): Promise<boolean> {
+  const invoke = resolveDownloadInvoke(deps)
+  if (!isValidDownloadName(fileName)) throw new Error(INVALID_FILE_NAME_ERROR)
+  const raw = await callDownloadInvoke(invoke, 'pf_remove_download', { fileName })
+  if (typeof raw !== 'boolean') throw new Error('删除下载文件返回格式非法')
+  return raw
 }

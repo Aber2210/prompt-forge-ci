@@ -55,7 +55,7 @@ const MAX_UPSTREAM_ERROR_BYTES = 16 * 1024
 const BODY_LIMIT_LABEL = `${Math.round(MAX_BODY_BYTES / 1024 / 1024)}MB`
 const VIDEO_MIMES = new Set(['video/mp4', 'video/webm', 'video/quicktime', 'video/ogg'])
 const MIN_UPSTREAM_POLL_INTERVAL_CAP_MS = 250
-const DEFAULT_MAX_VIDEO_BYTES = 50 * 1024 * 1024
+const DEFAULT_MAX_VIDEO_BYTES = 100 * 1024 * 1024
 const DEFAULT_MAX_STORED_BYTES = 256 * 1024 * 1024
 const DEFAULT_JOB_TTL_MS = 30 * 60 * 1000
 
