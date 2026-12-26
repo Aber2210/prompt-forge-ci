@@ -999,6 +999,98 @@ mod tests {
         );
     }
 
+    /// 超过 64MB 的真实流式下载：本地 `TcpListener` 逐块写 65MB+123 字节固定 64KB 块，
+    /// 生产核心逐块落盘；只抽查头/尾/中段字节（不整体读入内存），校验无 `.part` 残留与目录清理。
+    #[test]
+    fn stream_download_over_64mb_writes_exact_bytes_without_part_leftover() {
+        const BLOCK: usize = 64 * 1024;
+        const TOTAL: u64 = 65 * 1024 * 1024 + 123;
+        // 每个 64KB 块内为同一字节，按块序号变化；可 O(1) 计算任意偏移的期望值
+        fn pattern_byte(offset: u64) -> u8 {
+            ((offset / BLOCK as u64) as u8)
+                .wrapping_mul(37)
+                .wrapping_add(11)
+        }
+
+        let dir = TempDir::new("over-64mb");
+        let server = TestServer::start(|mut s| {
+            let _ = read_request_head(&mut s);
+            let _ = s.set_write_timeout(Some(Duration::from_secs(15)));
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {TOTAL}\r\nConnection: close\r\n\r\n"
+            );
+            if s.write_all(head.as_bytes()).is_err() {
+                return;
+            }
+            let mut block = vec![0u8; BLOCK];
+            let mut written: u64 = 0;
+            while written < TOTAL {
+                let chunk_len = ((TOTAL - written) as usize).min(BLOCK);
+                block[..chunk_len].fill(pattern_byte(written));
+                if s.write_all(&block[..chunk_len]).is_err() {
+                    return;
+                }
+                written += chunk_len as u64;
+            }
+            let _ = s.flush();
+        });
+        let _allow = LoopbackAllowGuard::new();
+        let started = Instant::now();
+        let res = tauri::async_runtime::block_on(download_stream_to_dir(
+            StreamFetchArgs {
+                url: server.url("/big.bin"),
+                file_name: Some("big.bin".to_string()),
+                ..Default::default()
+            },
+            dir.path(),
+        ))
+        .unwrap();
+        let elapsed = started.elapsed();
+        eprintln!(">64MB 流式下载 {TOTAL} 字节耗时 {elapsed:?}");
+
+        assert_eq!(res.bytes, TOTAL);
+        assert_eq!(res.file_name, "big.bin");
+        let final_path = PathBuf::from(&res.path);
+        assert_eq!(final_path.parent().unwrap(), dir.path().join("downloads"));
+        assert_eq!(fs::metadata(&final_path).unwrap().len(), TOTAL);
+
+        // 抽查头/块边界/中段/尾，不把 65MB 整体读入内存
+        let mut file = File::open(&final_path).unwrap();
+        let mut head = vec![0u8; 1024];
+        file.read_exact(&mut head).unwrap();
+        assert!(head.iter().all(|&b| b == pattern_byte(0)), "头部字节不符");
+
+        file.seek(SeekFrom::Start(BLOCK as u64 - 2)).unwrap();
+        let mut boundary = [0u8; 4];
+        file.read_exact(&mut boundary).unwrap();
+        assert_eq!(boundary[0], pattern_byte(0));
+        assert_eq!(boundary[1], pattern_byte(0));
+        assert_eq!(boundary[2], pattern_byte(BLOCK as u64));
+        assert_eq!(boundary[3], pattern_byte(BLOCK as u64));
+
+        let mid_offset = TOTAL / 2;
+        file.seek(SeekFrom::Start(mid_offset)).unwrap();
+        let mut mid = vec![0u8; 4096];
+        file.read_exact(&mut mid).unwrap();
+        assert!(
+            mid.iter().all(|&b| b == pattern_byte(mid_offset)),
+            "中段字节不符"
+        );
+
+        let tail_offset = TOTAL - 123;
+        file.seek(SeekFrom::Start(tail_offset)).unwrap();
+        let mut tail = [0u8; 123];
+        file.read_exact(&mut tail).unwrap();
+        assert!(
+            tail.iter().all(|&b| b == pattern_byte(tail_offset)),
+            "尾部字节不符"
+        );
+
+        // 只留下最终文件，无 `.part` 临时文件残留
+        assert_eq!(files_in_dir(&dir.path().join("downloads")), vec!["big.bin"]);
+        assert!(files_in_dir(dir.path()).contains(&"downloads".to_string()));
+    }
+
     #[test]
     fn content_length_over_limit_is_rejected_without_creating_files() {
         let dir = TempDir::new("cl-limit");

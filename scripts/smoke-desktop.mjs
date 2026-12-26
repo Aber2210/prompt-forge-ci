@@ -21,6 +21,13 @@
  *      再次 pf_download_info 报「下载文件不存在」；pf_assembly_upload raw 形态（Uint8Array +
  *      x-pf-assembly-meta）正向写入 data/exports/jobs/<job>/clips/<name> 且内容一致；
  *      pf_assembly_cancel 无活跃进程返回 false 且清理该 job 临时目录；
+ *   g) 可选真实 ffmpeg 正向（仅当 `pf_ffmpeg_probe` 返回 `available === true` 时追加 4 项断言）：
+ *      Node 侧用真实 ffmpeg 在 OS 临时目录生成两个极小 MP4 片段（libx264/yuv420p，不污染 DATA_DIR），
+ *      页面内经 raw IPC（Uint8Array + x-pf-assembly-meta）上传到 job e2e-real-ffmpeg-1234 并调用
+ *      pf_assembly_run；断言两片段上传 resolve、run 返回 { path, bytes, elapsedMs } 且
+ *      DATA_DIR/exports/e2e-real-ffmpeg.mp4 大小一致并含 ftyp 头、输出可被真实 ffmpeg 完整解码
+ *      （-v error -i <output> -f null - 退出码 0）、任务临时目录已清理。结束时清理临时片段/输出。
+ *      因此断言总数：无 ffmpeg 时 38 项；有可用 ffmpeg 时 42 项（+4）。
  *   d) 单实例：再启动一个同 exe 子进程，须在约 10 秒内自行退出（exit code 0）。
  *
  * 注意：真实桌面 GUI（WebView2 / DPAPI / 原生确认框）只能在 Windows 桌面本地或自托管
@@ -32,14 +39,17 @@
  *   PF_DESKTOP_TIMEOUT_MS  可选，总超时（默认 90000）
  *   PF_DESKTOP_READY_TIMEOUT_MS  可选，首屏页面加载/渲染等待（默认 45000；冷启动/杀毒扫描较慢时可调大）
  *   PF_DESKTOP_BROWSER_ARGS  可选，追加到 WebView2 浏览器参数（如受限沙箱本地实测可加 --no-sandbox；CI 不需要）
+ *   PF_FFMPEG_PATH  可选，经继承的 process.env 传给桌面应用（与 PATH 中的 ffmpeg 一起决定 pf_ffmpeg_probe 是否可用；
+ *                   可用时追加 g) 组 4 项真实 ffmpeg 拼接正向断言，不可用时保持 38 项）
  *
  * 用法：node scripts/smoke-desktop.mjs
  */
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import http from 'node:http'
 import net from 'node:net'
+import os from 'node:os'
 import path from 'node:path'
 
 import { createChecker } from './_harness.mjs'
@@ -56,6 +66,9 @@ const DOWNLOAD_TEST_BYTES = Buffer.from([0, 1, 2, 255, 254, 65, 66, 67, 68, 69, 
 const ASSEMBLY_JOB = 'e2e-job-1234'
 const ASSEMBLY_CLIP_NAME = 'shot-001.mp4'
 const ASSEMBLY_CLIP_BYTES = Buffer.from([9, 8, 7, 6, 5])
+// 可选真实 ffmpeg 正向用例固定 job / 输出名（仅 pf_ffmpeg_probe 可用时执行）
+const REAL_FFMPEG_JOB = 'e2e-real-ffmpeg-1234'
+const REAL_FFMPEG_OUTPUT = 'e2e-real-ffmpeg.mp4'
 const TOTAL_TIMEOUT_MS = Number(process.env.PF_DESKTOP_TIMEOUT_MS) || 90_000
 const CDP_WAIT_MS = 30_000
 const READY_WAIT_MS = Number(process.env.PF_DESKTOP_READY_TIMEOUT_MS) || 45_000
@@ -73,6 +86,7 @@ let ssrfHits = 0
 let appStderr = ''
 let cleanupPromise = null
 let dataDirTouched = false
+let realFfmpegTmpDir = null
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -134,6 +148,12 @@ async function cleanup() {
     try {
       fs.rmSync(path.join(DATA_DIR, 'downloads', DOWNLOAD_TEST_NAME), { force: true })
       fs.rmSync(path.join(DATA_DIR, 'exports', 'jobs', ASSEMBLY_JOB), { recursive: true, force: true })
+      fs.rmSync(path.join(DATA_DIR, 'exports', REAL_FFMPEG_OUTPUT), { force: true })
+      fs.rmSync(path.join(DATA_DIR, 'exports', 'jobs', REAL_FFMPEG_JOB), { recursive: true, force: true })
+      if (realFfmpegTmpDir) {
+        fs.rmSync(realFfmpegTmpDir, { recursive: true, force: true })
+        realFfmpegTmpDir = null
+      }
     } catch {
       /* noop */
     }
@@ -895,6 +915,189 @@ async function main() {
     secondResult.error ?? `exit=${secondResult.code ?? 'null'}`,
   )
   check('单实例：首个实例仍存活', appProc.exitCode === null, `exit=${appProc.exitCode ?? 'null'}`)
+
+  /* g) 可选真实 ffmpeg 正向（仅 probe available === true 时追加 4 项；无 ffmpeg 时总数保持 38 项） */
+  if (ffmpegAvailable) {
+    const ffmpegPath =
+      typeof ffmpegProbeValue?.path === 'string' && ffmpegProbeValue.path.length > 0
+        ? ffmpegProbeValue.path
+        : String(process.env.PF_FFMPEG_PATH || '')
+            .trim()
+            .replace(/^"|"$/g, '')
+    const realOutPath = path.join(DATA_DIR, 'exports', REAL_FFMPEG_OUTPUT)
+    const realJobDir = path.join(DATA_DIR, 'exports', 'jobs', REAL_FFMPEG_JOB)
+    let real = null
+    let realErr = ''
+    let outCheck = { exists: false, size: null, ftyp: false }
+    try {
+      realFfmpegTmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'pf-e2e-ffmpeg-'))
+      const genClip = (name, color) => {
+        const clipPath = path.join(realFfmpegTmpDir, name)
+        const r = spawnSync(
+          ffmpegPath,
+          [
+            '-y',
+            '-v',
+            'error',
+            '-f',
+            'lavfi',
+            '-i',
+            `color=c=${color}:s=64x64:d=0.5`,
+            '-c:v',
+            'libx264',
+            '-pix_fmt',
+            'yuv420p',
+            '-an',
+            '-r',
+            '10',
+            clipPath,
+          ],
+          { encoding: 'utf8', timeout: 20_000, windowsHide: true },
+        )
+        if (r.error) throw new Error(`生成片段 ${name} 启动失败：${r.error.message}`)
+        if (r.status !== 0) {
+          throw new Error(
+            `生成片段 ${name} 失败（exit=${r.status}）：${String(r.stderr || '')
+              .trim()
+              .slice(0, 160)}`,
+          )
+        }
+        return fs.readFileSync(clipPath)
+      }
+      const clip1 = genClip('shot-001.mp4', 'red')
+      const clip2 = genClip('shot-002.mp4', 'blue')
+      // 页面内：raw 形态上传两片段（Uint8Array + x-pf-assembly-meta），再调用 pf_assembly_run
+      real = await ev(`
+        const invoke = window.__TAURI_INTERNALS__.invoke
+        const upload = async (name, b64) => {
+          const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))
+          try {
+            await invoke('pf_assembly_upload', bytes, {
+              headers: {
+                'x-pf-assembly-meta': btoa(JSON.stringify({ job: ${JSON.stringify(REAL_FFMPEG_JOB)}, name })),
+              },
+            })
+            return { rejected: false, error: '', size: bytes.length }
+          } catch (e) {
+            return { rejected: true, error: String(e), size: bytes.length }
+          }
+        }
+        const up1 = await upload('shot-001.mp4', ${JSON.stringify(clip1.toString('base64'))})
+        const up2 = await upload('shot-002.mp4', ${JSON.stringify(clip2.toString('base64'))})
+        let run
+        try {
+          const value = await invoke('pf_assembly_run', {
+            job: ${JSON.stringify(REAL_FFMPEG_JOB)},
+            outputName: ${JSON.stringify(REAL_FFMPEG_OUTPUT)},
+          })
+          run = { rejected: false, value, error: '' }
+        } catch (e) {
+          run = { rejected: true, value: null, error: String(e) }
+        }
+        return {
+          up1,
+          up2,
+          run,
+          clip1Bytes: ${clip1.length},
+          clip2Bytes: ${clip2.length},
+        }
+      `)
+      // Node 侧确认输出文件存在、大小与 bytes 一致、offset 4 为 MP4 'ftyp'
+      if (fs.existsSync(realOutPath)) {
+        outCheck.exists = true
+        outCheck.size = fs.statSync(realOutPath).size
+        const fd = fs.openSync(realOutPath, 'r')
+        try {
+          const head = Buffer.alloc(12)
+          const n = fs.readSync(fd, head, 0, 12, 0)
+          outCheck.ftyp = n >= 8 && head.subarray(4, 8).toString('latin1') === 'ftyp'
+        } finally {
+          fs.closeSync(fd)
+        }
+      }
+    } catch (e) {
+      realErr = String(e?.message ?? e)
+    }
+
+    const runValue = real?.run?.value
+    const pathMatches =
+      typeof runValue?.path === 'string' &&
+      path.resolve(runValue.path).toLowerCase() === path.resolve(realOutPath).toLowerCase()
+    check(
+      '真实 ffmpeg：两个 MP4 片段 raw 上传（Uint8Array + x-pf-assembly-meta）均成功 resolve',
+      realErr === '' &&
+        real?.up1?.rejected === false &&
+        real?.up2?.rejected === false &&
+        real?.up1?.size > 0 &&
+        real?.up2?.size > 0,
+      realErr || `up1=${JSON.stringify(real?.up1 ?? null)} up2=${JSON.stringify(real?.up2 ?? null)}`,
+    )
+    check(
+      '真实 ffmpeg：pf_assembly_run 返回 { path, bytes, elapsedMs }，exports 输出存在、大小一致且含 MP4 ftyp 头',
+      realErr === '' &&
+        real?.run?.rejected === false &&
+        typeof runValue?.path === 'string' &&
+        pathMatches &&
+        typeof runValue?.bytes === 'number' &&
+        runValue.bytes > 0 &&
+        typeof runValue?.elapsedMs === 'number' &&
+        runValue.elapsedMs >= 0 &&
+        outCheck.exists &&
+        outCheck.size === runValue.bytes &&
+        outCheck.ftyp,
+      realErr ||
+        JSON.stringify({
+          run: real?.run ?? null,
+          outCheck,
+          expected: realOutPath,
+        }),
+    )
+
+    let decode = { status: null, stderr: '', error: '' }
+    if (realErr === '' && outCheck.exists) {
+      const r = spawnSync(ffmpegPath, ['-v', 'error', '-i', realOutPath, '-f', 'null', '-'], {
+        encoding: 'utf8',
+        timeout: 30_000,
+        windowsHide: true,
+      })
+      decode = {
+        status: r.status,
+        stderr: String(r.stderr || '')
+          .trim()
+          .slice(0, 200),
+        error: r.error ? String(r.error.message) : '',
+      }
+    }
+    check(
+      '真实 ffmpeg：输出可被真实 ffmpeg 完整解码（-v error -i <output> -f null - 退出码 0）',
+      realErr === '' && outCheck.exists && decode.error === '' && decode.status === 0 && decode.stderr === '',
+      realErr || `status=${decode.status} error=${decode.error} stderr=${decode.stderr}`,
+    )
+
+    const jobDirExists = fs.existsSync(realJobDir)
+    check(
+      '真实 ffmpeg：任务结束后临时目录 data/exports/jobs/e2e-real-ffmpeg-1234 已清理',
+      realErr === '' && real?.run?.rejected === false && !jobDirExists,
+      realErr ||
+        `runRejected=${String(real?.run?.rejected ?? 'ERR')} jobDirExists=${jobDirExists} error=${String(real?.run?.error ?? '').slice(0, 160)}`,
+    )
+
+    // 本地清理：输出文件、job 临时目录与 OS 临时片段
+    try {
+      fs.rmSync(realOutPath, { force: true })
+      fs.rmSync(realJobDir, { recursive: true, force: true })
+    } catch {
+      /* noop */
+    }
+    if (realFfmpegTmpDir) {
+      try {
+        fs.rmSync(realFfmpegTmpDir, { recursive: true, force: true })
+      } catch {
+        /* noop */
+      }
+      realFfmpegTmpDir = null
+    }
+  }
 }
 
 let timedOut = false

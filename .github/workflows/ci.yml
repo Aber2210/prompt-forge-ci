@@ -1,6 +1,7 @@
 # 质量门禁：类型 + 格式 + 全套 check 断言（自动发现）+ 生产构建 + 依赖漏洞审计 + Rust 单测/格式/lint。
 # 无头浏览器冒烟（smoke:*）在 smoke job 运行子集（push / PR / nightly / 手动触发；本地仍可 npm run smoke:* 手工跑）；
 # Rust 单测跑 windows-latest（与目标平台一致，无需装 webkit 系统库）；cargo audit 在 ubuntu-latest 独立跑。
+# cross-platform 的 ubuntu 安装 ffmpeg 并以 PF_REQUIRE_REAL_FFMPEG=1 强制真实 ffmpeg 拼接集成测试真实运行（macOS 未装 ffmpeg 时自动跳过）。
 name: CI
 
 on:
@@ -160,7 +161,7 @@ jobs:
       # 真实桌面 GUI E2E：启动构建产物，经 WebView2 CDP 验证页面加载、DPAPI 往返、私网 SSRF 拦截、新增命令 IPC 拒绝路径与正向路径（下载分块读/删除、raw 上传落盘/取消清理）与单实例
       - name: Desktop GUI E2E (WebView2 CDP)
         # GitHub 托管 Windows runner 无交互式桌面会话，WebView2 窗口无法启动（CDP 端口不可达）；
-        # 真实桌面/自托管 runner 上由仓库变量 PF_RUN_DESKTOP_E2E=1 开启（脚本本机交互桌面实测 38/38 项通过）。
+        # 真实桌面/自托管 runner 上由仓库变量 PF_RUN_DESKTOP_E2E=1 开启（脚本本机交互桌面实测 38/38 无 ffmpeg、42/42 配真实 ffmpeg）。
         if: vars.PF_RUN_DESKTOP_E2E == '1'
         env:
           PF_DESKTOP_EXE: src-tauri/target/debug/prompt-forge.exe
@@ -380,15 +381,19 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libsoup-3.0-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libsoup-3.0-dev ffmpeg
       - name: Rust format check
         working-directory: src-tauri
         run: cargo fmt --check
       - name: Rust clippy (all targets)
         working-directory: src-tauri
         run: cargo clippy --locked --all-targets -- -D warnings
+      # Linux（ubuntu）已安装 ffmpeg：强制真实 ffmpeg 拼接集成测试必须真实运行而非跳过（PF_REQUIRE_REAL_FFMPEG=1）；
+      # macOS 未安装 ffmpeg，真实 ffmpeg 测试自动跳过，其余测试（含 >64MB 流式下载本地 HTTP 集成测试）照常运行。
       - name: Rust unit tests
         working-directory: src-tauri
+        env:
+          PF_REQUIRE_REAL_FFMPEG: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
         run: cargo test --locked
 
   package:

@@ -1531,4 +1531,96 @@ mod tests {
         assert!(!lock_unpoisoned(running_jobs()).contains_key("asm-cancel-0001"));
         assert!(!cancel_running_job("asm-cancel-0001"));
     }
+
+    /// 真实 ffmpeg 集成测试（Windows / Linux / macOS 通用）：用真实 ffmpeg 生成两个极小片段，
+    /// 经生产上传沙箱与 `run_assembly_in`（固定参数数组、concat 列表）完成拼接，校验输出可解码与清理语义。
+    /// 找不到 ffmpeg 时：`PF_REQUIRE_REAL_FFMPEG=1` 直接失败（CI ubuntu job 强制真实运行），否则跳过。
+    #[test]
+    fn real_ffmpeg_assembles_clips_into_decodable_mp4() {
+        let ffmpeg = match resolve_ffmpeg_from_env() {
+            Ok(p) => p,
+            Err(reason) => {
+                if std::env::var("PF_REQUIRE_REAL_FFMPEG").as_deref() == Ok("1") {
+                    panic!(
+                        "PF_REQUIRE_REAL_FFMPEG=1 但未找到真实 ffmpeg（{reason}）：请安装 ffmpeg（含 libx264 与 aac）并加入 PATH，或设置 PF_FFMPEG_PATH 指向 ffmpeg 可执行文件"
+                    );
+                }
+                eprintln!("跳过 real_ffmpeg 测试：{reason}");
+                return;
+            }
+        };
+
+        let data_dir = TempDir::new("real-ffmpeg-data");
+        let src_dir = TempDir::new("real-ffmpeg-src");
+        let make_clip = |name: &str, color: &str| -> Vec<u8> {
+            let path = src_dir.path().join(name);
+            let source = format!("color=c={color}:s=64x64:d=0.5");
+            let output = Command::new(&ffmpeg)
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i", &source])
+                .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", "-r", "10"])
+                .arg(&path)
+                .stdin(Stdio::null())
+                .output()
+                .expect("启动真实 ffmpeg 生成测试片段失败");
+            assert!(
+                output.status.success(),
+                "真实 ffmpeg 生成测试片段失败（{name}）：{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            fs::read(&path).expect("读取生成的测试片段失败")
+        };
+        let red = make_clip("red.mp4", "red");
+        let blue = make_clip("blue.mp4", "blue");
+        assert!(
+            !red.is_empty() && !blue.is_empty(),
+            "生成的测试片段不应为空"
+        );
+
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let job = format!("asm-realff-{}-{seq}", std::process::id());
+        // 走生产上传沙箱路径写入两个片段（按文件名排序即拼接顺序）
+        upload_clip_in(data_dir.path(), &job, "shot-001.mp4", &red).unwrap();
+        upload_clip_in(data_dir.path(), &job, "shot-002.mp4", &blue).unwrap();
+
+        let result = run_assembly_in(data_dir.path(), &job, "final", Some(ffmpeg.as_path()))
+            .expect("真实 ffmpeg 拼接应成功");
+        let output = data_dir.path().join("exports").join("final.mp4");
+        assert_eq!(PathBuf::from(&result.path), output);
+        assert!(result.bytes > 0, "输出字节数应大于 0");
+        assert_eq!(fs::metadata(&output).unwrap().len(), result.bytes);
+
+        // MP4 头：offset 4..8 为 'ftyp' box 类型
+        let mut header = [0u8; 12];
+        {
+            let mut f = fs::File::open(&output).unwrap();
+            f.read_exact(&mut header).unwrap();
+        }
+        assert_eq!(&header[4..8], b"ftyp", "输出应为 MP4（offset 4 含 ftyp）");
+
+        // 用真实 ffmpeg 完整解码校验输出可播放（退出码 0 且无错误输出）
+        let decoded = Command::new(&ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&output)
+            .args(["-f", "null", "-"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("启动真实 ffmpeg 解码校验失败");
+        assert!(
+            decoded.status.success() && decoded.stderr.is_empty(),
+            "输出无法被真实 ffmpeg 完整解码：status={:?} stderr={}",
+            decoded.status,
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+
+        // 任务临时目录（jobs/<job>）已清理；最终输出保留在 exports 根
+        assert!(
+            !job_dir_of(data_dir.path(), &job).exists(),
+            "任务临时目录应已清理"
+        );
+        assert!(output.is_file());
+
+        // 临时输出清理后不残留；data_dir/src_dir 由 TempDir Drop 清理
+        fs::remove_file(&output).unwrap();
+        assert!(!output.exists());
+    }
 }
