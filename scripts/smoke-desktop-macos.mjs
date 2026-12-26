@@ -118,6 +118,7 @@ let appSpawnError = ''
 let appStdout = ''
 let secondStderr = ''
 let dataDirTouched = false
+let dataDir = ''
 let timedOut = false
 let cleanupPromise = null
 let tmpDir = null
@@ -407,7 +408,7 @@ async function main() {
 
   const resolved = resolveAppExecutable()
   const exe = resolved.exe
-  const dataDir = path.join(path.dirname(exe), 'data')
+  dataDir = path.join(path.dirname(exe), 'data')
   const usingOverride = Boolean((process.env.PF_DESKTOP_BIN || '').trim())
   const plist = path.join(APP_DIR, 'Contents', 'Info.plist')
   const bundleOk = usingOverride
