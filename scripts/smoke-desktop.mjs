@@ -10,6 +10,10 @@
  *      pf_unprotect / pf_protect 已从 IPC 移除（调用被拒绝）；
  *   c) 私网 SSRF 拦截：临时本地 HTTP 服务作为 127.0.0.1 目标，pf_fetch（旧 JSON 形态与
  *      Uint8Array + x-pf-fetch-meta 原始字节形态）都必须 reject 且未触达服务；
+ *   e) 新增 Rust 命令真机 IPC 校验（N67 装配执行 / N70 流式下载）：pf_ffmpeg_probe 返回形状、
+ *      pf_assembly_upload（raw 形态 + x-pf-assembly-meta）/pf_assembly_run 非法 job/输出名被拒、
+ *      pf_assembly_cancel 对不存在 job 返回 false、pf_fetch_stream 访问 127.0.0.1 被 SSRF 拦截、
+ *      pf_download_info/pf_read_download_chunk/pf_remove_download 拒绝非法名与缺失文件；
  *   d) 单实例：再启动一个同 exe 子进程，须在约 10 秒内自行退出（exit code 0）。
  *
  * 注意：真实桌面 GUI（WebView2 / DPAPI / 原生确认框）只能在 Windows 桌面本地或自托管
@@ -19,6 +23,7 @@
  *   PF_DESKTOP_EXE  可执行文件路径（默认 src-tauri/target/debug/prompt-forge.exe）
  *   PF_DESKTOP_CDP_PORT  可选，指定 CDP 端口（默认取随机空闲端口）
  *   PF_DESKTOP_TIMEOUT_MS  可选，总超时（默认 90000）
+ *   PF_DESKTOP_READY_TIMEOUT_MS  可选，首屏页面加载/渲染等待（默认 45000；冷启动/杀毒扫描较慢时可调大）
  *   PF_DESKTOP_BROWSER_ARGS  可选，追加到 WebView2 浏览器参数（如受限沙箱本地实测可加 --no-sandbox；CI 不需要）
  *
  * 用法：node scripts/smoke-desktop.mjs
@@ -40,6 +45,7 @@ const EXE = path.resolve(
 const DATA_DIR = path.join(path.dirname(EXE), 'data')
 const TOTAL_TIMEOUT_MS = Number(process.env.PF_DESKTOP_TIMEOUT_MS) || 90_000
 const CDP_WAIT_MS = 30_000
+const READY_WAIT_MS = Number(process.env.PF_DESKTOP_READY_TIMEOUT_MS) || 45_000
 const SEED_WAIT_MS = 30_000
 const SINGLE_INSTANCE_WAIT_MS = 10_000
 
@@ -319,7 +325,7 @@ async function main() {
         }
       `),
     (v) => v && v.rootChildren > 0 && v.ready === 'complete' && (v.text.length ?? 0) > 0,
-    20_000,
+    READY_WAIT_MS,
   )
 
   check(
@@ -509,6 +515,169 @@ async function main() {
     rawSsrf?.rejected === true && typeof rawSsrf?.error === 'string' && blockPattern.test(rawSsrf.error),
     rawSsrfErr || `error=${String(rawSsrf?.error ?? '').slice(0, 160)}`,
   )
+
+  /* e) 新增 Rust 命令真机 IPC 校验（N67 装配执行 / N70 流式下载）：确定性拒绝/形状断言，
+   *    不依赖本机是否安装 ffmpeg、外网或用户交互；pf_fetch_stream 的 127.0.0.1 调用放在
+   *    「临时本地 HTTP 服务未被触达」断言之前，确保新增调用同样不得触达本地服务。 */
+  const asmMetaBadJobB64 = Buffer.from(JSON.stringify({ job: 'bad', name: 'x.mp4' }), 'utf8').toString('base64')
+  const asmMetaTraversalB64 = Buffer.from(
+    JSON.stringify({ job: 'e2e-job-1234', name: '../evil.mp4' }),
+    'utf8',
+  ).toString('base64')
+  let newCmds = null
+  let newCmdsErr = ''
+  try {
+    newCmds = await ev(`
+      const invoke = window.__TAURI_INTERNALS__.invoke
+      const call = async (fn) => {
+        try {
+          return { rejected: false, value: await fn(), error: '' }
+        } catch (e) {
+          return { rejected: true, value: undefined, error: String(e) }
+        }
+      }
+      const probe = await call(() => invoke('pf_ffmpeg_probe'))
+      const uploadBadJob = await call(() =>
+        invoke('pf_assembly_upload', new Uint8Array([1, 2, 3]), {
+          headers: { 'x-pf-assembly-meta': ${JSON.stringify(asmMetaBadJobB64)} },
+        }),
+      )
+      const uploadTraversal = await call(() =>
+        invoke('pf_assembly_upload', new Uint8Array([1, 2, 3]), {
+          headers: { 'x-pf-assembly-meta': ${JSON.stringify(asmMetaTraversalB64)} },
+        }),
+      )
+      const runBadJob = await call(() =>
+        invoke('pf_assembly_run', { job: '../evil', outputName: 'out.mp4' }),
+      )
+      const runBadOutput = await call(() =>
+        invoke('pf_assembly_run', { job: 'e2e-job-1234', outputName: '../evil.mp4' }),
+      )
+      const cancelMissing = await call(() => invoke('pf_assembly_cancel', { job: 'e2e-no-such-job-1234' }))
+      const streamSsrf = await call(() =>
+        invoke('pf_fetch_stream', {
+          args: { url: ${JSON.stringify(ssrfUrl)}, headers: [], requestId: 'e2e-stream' },
+        }),
+      )
+      const infoBadName = await call(() => invoke('pf_download_info', { fileName: '..' }))
+      const infoMissing = await call(() => invoke('pf_download_info', { fileName: 'no-such-file.bin' }))
+      const chunkBadName = await call(() =>
+        invoke('pf_read_download_chunk', { fileName: '../evil', offset: 0, len: 8 }),
+      )
+      const chunkMissing = await call(() =>
+        invoke('pf_read_download_chunk', { fileName: 'no-such-file.bin', offset: 0, len: 8 }),
+      )
+      const removeBadName = await call(() => invoke('pf_remove_download', { fileName: '../evil' }))
+      const removeMissing = await call(() => invoke('pf_remove_download', { fileName: 'no-such-file.bin' }))
+      return {
+        probe,
+        uploadBadJob,
+        uploadTraversal,
+        runBadJob,
+        runBadOutput,
+        cancelMissing,
+        streamSsrf,
+        infoBadName,
+        infoMissing,
+        chunkBadName,
+        chunkMissing,
+        removeBadName,
+        removeMissing,
+      }
+    `)
+  } catch (e) {
+    newCmdsErr = String(e?.message ?? e)
+  }
+
+  const ffmpegProbeValue = newCmds?.probe?.value
+  const ffmpegAvailable = ffmpegProbeValue?.available === true
+  check(
+    'pf_ffmpeg_probe 返回对象且 available 为布尔值',
+    newCmds?.probe?.rejected === false &&
+      ffmpegProbeValue !== null &&
+      typeof ffmpegProbeValue === 'object' &&
+      typeof ffmpegProbeValue.available === 'boolean' &&
+      (ffmpegAvailable
+        ? typeof ffmpegProbeValue.path === 'string' && ffmpegProbeValue.path.length > 0
+        : typeof ffmpegProbeValue.reason === 'string' && ffmpegProbeValue.reason.length > 0),
+    newCmdsErr || JSON.stringify(ffmpegProbeValue ?? null),
+  )
+
+  check(
+    'pf_assembly_upload 原始字节形态拒绝非法 job（x-pf-assembly-meta + Uint8Array）',
+    newCmds?.uploadBadJob?.rejected === true &&
+      typeof newCmds?.uploadBadJob?.error === 'string' &&
+      /任务标识非法/.test(newCmds.uploadBadJob.error),
+    newCmdsErr || `error=${String(newCmds?.uploadBadJob?.error ?? '').slice(0, 160)}`,
+  )
+  check(
+    'pf_assembly_upload 原始字节形态拒绝片段名路径穿越（../evil.mp4）',
+    newCmds?.uploadTraversal?.rejected === true &&
+      typeof newCmds?.uploadTraversal?.error === 'string' &&
+      /片段文件名非法/.test(newCmds.uploadTraversal.error),
+    newCmdsErr || `error=${String(newCmds?.uploadTraversal?.error ?? '').slice(0, 160)}`,
+  )
+
+  check(
+    'pf_assembly_run 拒绝非法 job（../evil）并返回错误',
+    newCmds?.runBadJob?.rejected === true &&
+      typeof newCmds?.runBadJob?.error === 'string' &&
+      /任务标识非法/.test(newCmds.runBadJob.error),
+    newCmdsErr || `error=${String(newCmds?.runBadJob?.error ?? '').slice(0, 160)}`,
+  )
+  const runBadOutputError = String(newCmds?.runBadOutput?.error ?? '')
+  check(
+    'pf_assembly_run 拒绝非法输出名（../evil.mp4）且不启动 ffmpeg',
+    newCmds?.runBadOutput?.rejected === true &&
+      (ffmpegAvailable
+        ? /输出文件名非法/.test(runBadOutputError)
+        : /输出文件名非法|未找到 ffmpeg/.test(runBadOutputError)),
+    newCmdsErr ||
+      `probe.available=${String(ffmpegProbeValue?.available ?? 'ERR')} error=${runBadOutputError.slice(0, 160)}`,
+  )
+  check(
+    'pf_assembly_cancel 对不存在的合法 job 返回 false',
+    newCmds?.cancelMissing?.rejected === false && newCmds?.cancelMissing?.value === false,
+    newCmdsErr ||
+      `rejected=${String(newCmds?.cancelMissing?.rejected ?? 'ERR')} value=${JSON.stringify(newCmds?.cancelMissing?.value ?? null)} error=${String(newCmds?.cancelMissing?.error ?? '').slice(0, 160)}`,
+  )
+
+  check(
+    'pf_fetch_stream 访问 127.0.0.1 被 SSRF 拦截（reject 且含拦截/私网/环回关键字）',
+    newCmds?.streamSsrf?.rejected === true &&
+      typeof newCmds?.streamSsrf?.error === 'string' &&
+      blockPattern.test(newCmds.streamSsrf.error),
+    newCmdsErr || `error=${String(newCmds?.streamSsrf?.error ?? '').slice(0, 160)}`,
+  )
+
+  check(
+    'pf_download_info 拒绝非法文件名（..）且缺失文件报「不存在」',
+    newCmds?.infoBadName?.rejected === true &&
+      /下载文件名非法/.test(String(newCmds?.infoBadName?.error ?? '')) &&
+      newCmds?.infoMissing?.rejected === true &&
+      /不存在/.test(String(newCmds?.infoMissing?.error ?? '')),
+    newCmdsErr ||
+      `bad=${String(newCmds?.infoBadName?.error ?? '').slice(0, 80)} missing=${String(newCmds?.infoMissing?.error ?? '').slice(0, 80)}`,
+  )
+  check(
+    'pf_read_download_chunk 拒绝非法文件名（../evil）且缺失文件报「不存在」',
+    newCmds?.chunkBadName?.rejected === true &&
+      /下载文件名非法/.test(String(newCmds?.chunkBadName?.error ?? '')) &&
+      newCmds?.chunkMissing?.rejected === true &&
+      /不存在/.test(String(newCmds?.chunkMissing?.error ?? '')),
+    newCmdsErr ||
+      `bad=${String(newCmds?.chunkBadName?.error ?? '').slice(0, 80)} missing=${String(newCmds?.chunkMissing?.error ?? '').slice(0, 80)}`,
+  )
+  check(
+    'pf_remove_download 拒绝非法文件名（../evil）且对缺失文件返回 false',
+    newCmds?.removeBadName?.rejected === true &&
+      /下载文件名非法/.test(String(newCmds?.removeBadName?.error ?? '')) &&
+      newCmds?.removeMissing?.rejected === false &&
+      newCmds?.removeMissing?.value === false,
+    newCmdsErr ||
+      `bad=${String(newCmds?.removeBadName?.error ?? '').slice(0, 80)} missingValue=${JSON.stringify(newCmds?.removeMissing?.value ?? null)}`,
+  )
+
   check('临时本地 HTTP 服务未被触达', ssrfHits === 0, `命中次数=${ssrfHits}`)
 
   /* d) 单实例：第二个同 exe 进程须在 10 秒内自行退出（exit code 0） */
