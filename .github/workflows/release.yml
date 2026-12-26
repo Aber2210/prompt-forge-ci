@@ -216,7 +216,7 @@ jobs:
           try {
             [IO.File]::WriteAllBytes($tmpPfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE_PFX_BASE64))
             $securePwd = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
-            $cert = Import-PfxCertificate -FilePath $tmpPfx -CertStoreLocation 'Cert:/CurrentUser/My' -Password $securePwd
+            $cert = Import-PfxCertificate -FilePath $tmpPfx -CertStoreLocation 'Cert:\CurrentUser\My' -Password $securePwd
             if (-not $cert -or -not $cert.Thumbprint) { throw '导入 PFX 后未取得证书指纹' }
             $thumb = $cert.Thumbprint
             $cfgPath = 'src-tauri/tauri.conf.json'
@@ -233,17 +233,6 @@ jobs:
             Write-Host "已导入 Authenticode 证书：Subject=$($cert.Subject) Thumbprint=$thumb（配置证书指纹与 SHA-256 时间戳）"
           } finally {
             Remove-Item -Path $tmpPfx -Force -ErrorAction SilentlyContinue
-          }
-
-      - name: Cleanup Windows Authenticode certificate
-        if: always() && runner.os == 'Windows' && (github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == matrix.target)
-        shell: pwsh
-        env:
-          WIN_CERT_THUMBPRINT: ${{ steps.win-sign.outputs.thumbprint }}
-        run: |
-          if ($env:WIN_CERT_THUMBPRINT) {
-            Remove-Item -Path "Cert:/CurrentUser/My/$($env:WIN_CERT_THUMBPRINT)" -Force -ErrorAction SilentlyContinue
-            Write-Host "已移除临时导入的 Authenticode 证书（Thumbprint=$($env:WIN_CERT_THUMBPRINT)）"
           }
 
       # 官方 tauri-action：执行 tauri build 并创建/更新 GitHub Release，上传各平台安装包、updater 产物与 latest.json。
@@ -274,3 +263,14 @@ jobs:
           updaterJsonPreferNsis: true
           uploadPlainBinary: ${{ matrix.plain_binary }}
           args: ${{ matrix.args }}
+
+      - name: Cleanup Windows Authenticode certificate
+        if: always() && runner.os == 'Windows' && (github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == matrix.target)
+        shell: pwsh
+        env:
+          WIN_CERT_THUMBPRINT: ${{ steps.win-sign.outputs.thumbprint }}
+        run: |
+          if ($env:WIN_CERT_THUMBPRINT) {
+            Remove-Item -Path (Join-Path 'Cert:\CurrentUser\My' $env:WIN_CERT_THUMBPRINT) -Force -ErrorAction SilentlyContinue
+            Write-Host "已移除临时导入的 Authenticode 证书（Thumbprint=$($env:WIN_CERT_THUMBPRINT)）"
+          }
