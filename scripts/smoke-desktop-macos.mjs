@@ -61,7 +61,7 @@ const APP_DIR = path.resolve(
 )
 const TOTAL_TIMEOUT_MS = Number(process.env.PF_DESKTOP_TIMEOUT_MS) || 180_000
 const STARTUP_WAIT_MS = Number(process.env.PF_MACOS_STARTUP_WAIT_MS) || 2500
-const DATA_DIR_WAIT_MS = 20_000
+const dataDir_WAIT_MS = 20_000
 const WINDOW_WAIT_MS = Number(process.env.PF_MACOS_WINDOW_TIMEOUT_MS) || 30_000
 const SINGLE_INSTANCE_WAIT_MS = 10_000
 
@@ -372,8 +372,8 @@ async function cleanup() {
       dataRemoved = false
       for (let i = 0; i < 8; i++) {
         try {
-          await fsp.rm(DATA_DIR, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
-          if (!fs.existsSync(DATA_DIR)) {
+          await fsp.rm(dataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
+          if (!fs.existsSync(dataDir)) {
             dataRemoved = true
             break
           }
@@ -390,12 +390,12 @@ async function cleanup() {
         /* noop */
       }
     }
-    const dataDirExists = fs.existsSync(DATA_DIR)
+    const dataDirExists = fs.existsSync(dataDir)
     const appAlive = isAppAlive()
     const ok = !appAlive && dataRemoved && (!dataDirTouched || !dataDirExists)
     return {
       ok,
-      detail: `appAlive=${appAlive} exit=${appProc?.exitCode ?? 'null'} signal=${appProc?.signalCode ?? '-'} dataDir=${DATA_DIR} exists=${dataDirExists} touched=${dataDirTouched}`,
+      detail: `appAlive=${appAlive} exit=${appProc?.exitCode ?? 'null'} signal=${appProc?.signalCode ?? '-'} dataDir=${dataDir} exists=${dataDirExists} touched=${dataDirTouched}`,
     }
   })()
   return cleanupPromise
@@ -453,7 +453,7 @@ async function main() {
 
   // 3) 应用数据目录（portable_data_dir：可执行文件同级 data/）已初始化
   let dataDirReady = false
-  const dataDeadline = Date.now() + DATA_DIR_WAIT_MS
+  const dataDeadline = Date.now() + dataDir_WAIT_MS
   while (Date.now() < dataDeadline) {
     try {
       if (fs.existsSync(dataDir) && fs.statSync(dataDir).isDirectory()) {
