@@ -6,7 +6,15 @@
 ///
 /// 返回 `None` 表示当前位置不可写（例如 exe 在只读目录 / Program Files），
 /// 这时不指定目录，交回 Tauri 用默认位置，保证应用仍然可用。
-pub(crate) fn portable_data_dir() -> Option<std::path::PathBuf> {
+// 进程内数据根单次解析缓存（N108）：Windows 下便携探测需要写临时探针文件，若每次调用都重探，
+// 并发线程会因探针文件共享冲突偶发返回 None 回落标准目录，导致同进程分裂成「便携 data/ + 标准目录」两个数据根。
+// OnceLock 自 Rust 1.70 稳定（符合 MSRV 1.77.2），保证全进程所有线程共享同一个解析结果。
+static PORTABLE_DATA_DIR_CACHE: std::sync::OnceLock<Option<std::path::PathBuf>> =
+    std::sync::OnceLock::new();
+static APP_DATA_DIR_CACHE: std::sync::OnceLock<Option<std::path::PathBuf>> =
+    std::sync::OnceLock::new();
+
+fn resolve_portable_data_dir_uncached() -> Option<std::path::PathBuf> {
     // PM-13：便携 data/ 策略仅限 Windows（Windows 目录结构可随目录拷贝）。
     // macOS 的 current_exe 在 PromptForge.app/Contents/MacOS/ 下，写同级 data/ 会写进 .app 包内，
     // 破坏 codesign 封缄并在 Tauri 更新整包替换 .app 时丢库；Linux 同样统一走标准数据目录。
@@ -19,7 +27,8 @@ pub(crate) fn portable_data_dir() -> Option<std::path::PathBuf> {
         std::fs::create_dir_all(&dir).ok()?;
 
         // 可写性探测：别在只读位置硬写一个跑不起来的目录
-        let probe = dir.join(".write-probe");
+        // 探针文件名带 PID：跨进程并发探测同一 data/ 目录也不互踩同一文件句柄
+        let probe = dir.join(format!(".write-probe-{}", std::process::id()));
         std::fs::write(&probe, b"1").ok()?;
         let _ = std::fs::remove_file(&probe);
 
@@ -29,6 +38,12 @@ pub(crate) fn portable_data_dir() -> Option<std::path::PathBuf> {
     {
         None
     }
+}
+
+pub(crate) fn portable_data_dir() -> Option<std::path::PathBuf> {
+    PORTABLE_DATA_DIR_CACHE
+        .get_or_init(resolve_portable_data_dir_uncached)
+        .clone()
 }
 
 /// 纯函数：按目标 OS 与候选环境路径解析平台标准数据目录（便于跨平台单测，不依赖运行宿主 OS）。
@@ -90,10 +105,9 @@ pub(crate) fn platform_standard_data_dir() -> Option<std::path::PathBuf> {
 /// WebView data_directory、凭据 vault secrets.json、流式下载 downloads/、拼接 exports/、crash.log 全部共用此根，
 /// 彻底消除原先「WebView 一套、vault 一套、流式/拼接报错」的三向分裂。
 pub(crate) fn app_data_dir() -> Option<std::path::PathBuf> {
-    if let Some(d) = portable_data_dir() {
-        return Some(d);
-    }
-    platform_standard_data_dir()
+    APP_DATA_DIR_CACHE
+        .get_or_init(|| portable_data_dir().or_else(platform_standard_data_dir))
+        .clone()
 }
 
 /// 崩溃日志脱敏：不作为安全边界，只避免明显凭据被原样写进本地 crash.log。
@@ -315,5 +329,70 @@ pub(crate) mod dpapi {
     }
     pub(crate) fn unprotect(_cipher: &[u8]) -> Result<Vec<u8>, String> {
         Err("当前平台不支持凭据加密".to_string())
+    }
+}
+
+#[cfg(test)]
+mod n108_data_dir_concurrency_tests {
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn n108_concurrent_app_data_dir_returns_single_root() {
+        // 32 线程 Barrier 同步后并发解析数据目录：旧实现每次写固定名 .write-probe 做可写探测，
+        // Windows 并发打开同一文件触发共享冲突（ERROR_SHARING_VIOLATION）后 .ok()? 返回 None 回落标准目录，
+        // 导致同进程并发调用得到「便携 data/」与「标准目录」两个不同根（QA-07 数据根分裂）。
+        let threads = 32;
+        let rounds = 40;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+        for _ in 0..threads {
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut seen = std::collections::HashSet::new();
+                for _ in 0..rounds {
+                    let d = super::app_data_dir().expect("app_data_dir should resolve");
+                    seen.insert(d);
+                }
+                seen
+            }));
+        }
+        let mut all = std::collections::HashSet::new();
+        for h in handles {
+            for d in h.join().unwrap() {
+                all.insert(d);
+            }
+        }
+        assert_eq!(
+            all.len(),
+            1,
+            "同一进程内并发 app_data_dir() 返回了多个不同数据根: {all:?}"
+        );
+    }
+
+    #[test]
+    fn n108_pf_data_dir_info_path_matches_app_data_dir_concurrently() {
+        let threads = 16;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::new();
+        for _ in 0..threads {
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                for _ in 0..30 {
+                    let d = super::app_data_dir().unwrap();
+                    let info = crate::pf_data_dir_info();
+                    let p = info.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    assert_eq!(
+                        p,
+                        d.to_string_lossy().as_ref(),
+                        "同一线程相邻两次解析 path 不一致"
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }
