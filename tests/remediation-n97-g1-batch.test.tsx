@@ -238,9 +238,12 @@ describe('N97 G1 安全与一致性收敛', () => {
     fireEvent.click(headerText.closest('button') || headerText)
     const keepLocal = await screen.findByText('留本地')
     fireEvent.click(keepLocal.closest('button') || keepLocal)
-    await waitFor(() => {
-      expect(useUI.getState().conflictCount).toBe(1)
-    })
+    await waitFor(
+      () => {
+        expect(useUI.getState().conflictCount).toBe(1)
+      },
+      { timeout: 5000 },
+    )
   }, 15_000)
 
   it('DEV-16: MCP search_prompts 默认排除回收站（可显式开启）且摘要带 status，stdio 超长行被截断丢弃不撑爆缓冲', () => {

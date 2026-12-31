@@ -259,7 +259,7 @@ jobs:
           releaseName: PromptForge ${{ needs.quality-gate.outputs.tag }}
           releaseDraft: true
           prerelease: false
-          includeUpdaterJson: true
+          includeUpdaterJson: false
           updaterJsonPreferNsis: true
           uploadPlainBinary: false
           args: ${{ matrix.args }}
@@ -335,6 +335,94 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Build and upload updater latest.json
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.quality-gate.outputs.tag }}
+          RELEASE_PLATFORMS: ${{ inputs.platforms || 'windows-linux' }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          WORK=$(mktemp -d)
+          mkdir -p "$WORK/sigs"
+          # 从草稿 Release 拉取全部 updater minisign .sig 资产与资产名清单（需 GH_TOKEN 才能读草稿）
+          gh release download "$TAG" -p '*.sig' -D "$WORK/sigs" --clobber --repo "$REPO"
+          gh release view "$TAG" --repo "$REPO" --json body,createdAt --jq '{body,createdAt}' > "$WORK/meta.json"
+          gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' > "$WORK/asset-names.txt"
+          cat > "$WORK/build-latest.cjs" <<'EOF'
+          const fs = require('fs')
+          const path = require('path')
+          const work = process.argv[2]
+          const tag = process.env.TAG
+          const repo = process.env.REPO
+          const sel = process.env.RELEASE_PLATFORMS || 'windows-linux'
+          const names = fs.readFileSync(path.join(work, 'asset-names.txt'), 'utf8').split(/\r?\n/).filter(Boolean)
+          const meta = JSON.parse(fs.readFileSync(path.join(work, 'meta.json'), 'utf8'))
+          const readSig = (sigName) => {
+            if (!names.includes(sigName)) throw new Error('missing signature asset on draft: ' + sigName)
+            const s = fs.readFileSync(path.join(work, 'sigs', sigName), 'utf8').trim()
+            if (!s) throw new Error('empty signature asset content: ' + sigName)
+            return s
+          }
+          const canonicalUrl = (assetName) =>
+            'https://github.com/' + repo + '/releases/download/' + tag + '/' + encodeURIComponent(assetName)
+          const entryFor = (binName) => ({ signature: readSig(binName + '.sig'), url: canonicalUrl(binName) })
+          const platforms = {}
+          const wantWin = sel === 'all' || sel === 'windows' || sel === 'windows-linux'
+          const wantLinux = sel === 'all' || sel === 'linux' || sel === 'windows-linux'
+          if (wantWin) {
+            const nsis = names.find((n) => n.endsWith('-setup.exe') && !n.endsWith('.sig'))
+            if (!nsis) throw new Error('NSIS installer not found on draft release for windows selection')
+            const e = entryFor(nsis)
+            platforms['windows-x86_64'] = e
+            platforms['windows-x86_64-nsis'] = e
+          }
+          if (wantLinux) {
+            const ai = names.find((n) => n.endsWith('.AppImage'))
+            if (!ai) throw new Error('AppImage not found on draft release for linux selection')
+            const e = entryFor(ai)
+            platforms['linux-x86_64'] = e
+            platforms['linux-x86_64-appimage'] = e
+            const deb = names.find((n) => n.endsWith('.deb'))
+            if (deb && names.includes(deb + '.sig')) platforms['linux-x86_64-deb'] = entryFor(deb)
+          }
+          if (sel === 'all' || sel === 'macos') {
+            const tgzList = names.filter((n) => n.endsWith('.app.tar.gz'))
+            for (const tgz of tgzList) {
+              if (!names.includes(tgz + '.sig')) continue
+              const e = entryFor(tgz)
+              if (tgz.includes('aarch64')) {
+                platforms['darwin-aarch64'] = e
+                platforms['darwin-aarch64-app'] = e
+              } else {
+                platforms['darwin-x86_64'] = e
+                platforms['darwin-x86_64-app'] = e
+              }
+            }
+          }
+          const out = {
+            version: tag.replace(/^v/, ''),
+            notes: meta.body || '',
+            pub_date: meta.createdAt || new Date().toISOString(),
+            platforms,
+          }
+          fs.writeFileSync(path.join(work, 'latest.json'), JSON.stringify(out, null, 2) + '\n', 'utf8')
+          console.log('built latest.json keys:', Object.keys(platforms).join(','))
+          EOF
+          node "$WORK/build-latest.cjs" "$WORK"
+          for i in 1 2 3 4 5; do
+            if gh release upload "$TAG" "$WORK/latest.json" --clobber --repo "$REPO"; then
+              echo "latest.json uploaded successfully on attempt $i"
+              break
+            fi
+            if [ "$i" = 5 ]; then
+              echo "::error::上传 latest.json 重试 5 次均失败" >&2
+              exit 1
+            fi
+            sleep 5
+          done
+
       - name: Verify latest.json completeness and publish atomically
         shell: bash
         env:

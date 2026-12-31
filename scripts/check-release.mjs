@@ -300,7 +300,7 @@ check(
 const tauriAction = steps.find((s) => isStr(s?.uses) && s.uses.startsWith('tauri-apps/tauri-action@'))
 const actionEnv = tauriAction?.env ?? {}
 check(
-  'tauri-action：env 传 GITHUB_TOKEN/updater/Apple secrets，tagName 绑定 quality-gate 输出，releaseDraft: true（草稿构建）',
+  'tauri-action：env 传密钥、tagName 绑定、releaseDraft: true 且 includeUpdaterJson: false（latest.json 统一由 publish-release 生成避免竞态）',
   !!tauriAction &&
     /^tauri-apps\/tauri-action@v\d+$/.test(tauriAction.uses) &&
     actionEnv.GITHUB_TOKEN === '${{ secrets.GITHUB_TOKEN }}' &&
@@ -309,7 +309,7 @@ check(
     has(tauriAction.with?.releaseName, 'PromptForge') &&
     tauriAction.with?.releaseDraft === true &&
     tauriAction.with?.prerelease === false &&
-    tauriAction.with?.includeUpdaterJson === true &&
+    tauriAction.with?.includeUpdaterJson === false &&
     tauriAction.with?.updaterJsonPreferNsis === true &&
     // 禁用 tauri-action 直传裸 exe（实测其 uploadPlainBinary 上传的是未签名工作副本）：
     // 改由下方显式 signtool 签名 + 指纹校验步骤上传到草稿 Release，确保分发的便携 exe 也已签名。
@@ -356,6 +356,28 @@ check(
       !s.env?.GH_TOKEN &&
       !s.env?.GITHUB_TOKEN,
   ),
+)
+
+check(
+  'latest.json 由 publish-release 独立步骤从草稿 .sig 与资产名生成并重试上传（位于完整性校验与原子公开之前）',
+  (() => {
+    const idxBuild = pSteps.findIndex((s) => s?.name === 'Build and upload updater latest.json')
+    const idxVerify = pSteps.findIndex((s) => s?.name === 'Verify latest.json completeness and publish atomically')
+    const bRun = idxBuild >= 0 && isStr(pSteps[idxBuild]?.run) ? pSteps[idxBuild].run : ''
+    return (
+      idxBuild >= 0 &&
+      idxVerify > idxBuild &&
+      bRun.includes('*.sig') &&
+      bRun.includes('writeFileSync') &&
+      bRun.includes('windows-x86_64') &&
+      bRun.includes('linux-x86_64') &&
+      bRun.includes('/releases/download/') &&
+      bRun.includes('gh release upload') &&
+      bRun.includes('--clobber') &&
+      bRun.includes('for i in 1 2 3 4 5') &&
+      !bRun.includes('browser_download_url')
+    )
+  })(),
 )
 
 // ---------- 全局密钥零回显 ----------

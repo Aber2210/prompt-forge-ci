@@ -96,7 +96,7 @@ describe('QA-03 草稿构建 + latest.json 校验齐全后原子公开发布，�
     expect(action).toBeTruthy()
     const withBlock = action!.with as Record<string, unknown>
     expect(withBlock.releaseDraft).toBe(true)
-    expect(withBlock.includeUpdaterJson).toBe(true)
+    expect(withBlock.includeUpdaterJson).toBe(false)
     expect(withBlock.updaterJsonPreferNsis).toBe(true)
     expect(withBlock.uploadPlainBinary).toBe(false)
 
@@ -127,6 +127,24 @@ describe('QA-03 草稿构建 + latest.json 校验齐全后原子公开发布，�
     const relStepIfs = (jobs['release-tauri']!.steps as Record<string, unknown>[]).map((s) => String(s.if || ''))
     expect(relStepIfs.length).toBeGreaterThan(5)
     expect(relStepIfs.every((c) => c.includes('windows-linux') && c.includes('matrix.target'))).toBe(true)
+  })
+
+  it('latest.json 不在 tauri-action 内多腿合并，而由 publish-release 在上传后、公开前统一生成', () => {
+    const doc = loadReleaseDoc()
+    const jobs = doc.jobs as Record<string, Record<string, unknown>>
+    const pubSteps = jobs['publish-release']!.steps as Record<string, unknown>[]
+    const bIdx = pubSteps.findIndex((s) => s.name === 'Build and upload updater latest.json')
+    const vIdx = pubSteps.findIndex((s) => s.name === 'Verify latest.json completeness and publish atomically')
+    expect(bIdx).toBeGreaterThanOrEqual(0)
+    expect(vIdx).toBeGreaterThan(bIdx)
+    const bRun = String(pubSteps[bIdx]!.run)
+    expect(bRun).toContain('*.sig')
+    expect(bRun).toContain('windows-x86_64')
+    expect(bRun).toContain('linux-x86_64')
+    expect(bRun).toContain('gh release upload')
+    expect(bRun).toContain('--clobber')
+    expect(bRun).not.toContain('browser_download_url')
+    expect(bRun).not.toContain('secrets.')
   })
 
   it('tauri-action 不直传未签名裸 exe，便携 exe 由独立 signtool 签名步骤上传且位于证书清理前', () => {
