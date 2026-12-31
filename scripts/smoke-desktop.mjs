@@ -27,20 +27,21 @@
  *      pf_assembly_run；断言两片段上传 resolve、run 返回 { path, bytes, elapsedMs } 且
  *      DATA_DIR/exports/e2e-real-ffmpeg.mp4 大小一致并含 ftyp 头、输出可被真实 ffmpeg 完整解码
  *      （-v error -i <output> -f null - 退出码 0）、任务临时目录已清理。结束时清理临时片段/输出。
- *      因此断言总数：无 ffmpeg 时 38 项；有可用 ffmpeg 时 42 项（+4）。
+ *      因此断言总数：无 ffmpeg 时 39 项；有可用 ffmpeg 时 43 项（+4；N89 沙箱改造新增 1 项后口径）。
  *   d) 单实例：再启动一个同 exe 子进程，须在约 10 秒内自行退出（exit code 0）。
  *
  * 注意：真实桌面 GUI（WebView2 / DPAPI / 原生确认框）只能在 Windows 桌面本地或自托管
  * Windows runner 验证；CI 托管 runner 默认跳过本脚本（PF_RUN_DESKTOP_E2E=1 才运行）。
  *
  * 环境变量：
- *   PF_DESKTOP_EXE  可执行文件路径（默认 src-tauri/target/debug/prompt-forge.exe）
+ *   PF_DESKTOP_EXE  源可执行文件路径（默认 src-tauri/target/debug/prompt-forge.exe）。脚本会先复制到 OS 临时目录的
+ *                   独立沙箱目录再运行，沙箱 data/ 全新空目录创建、结束时仅删除整个沙箱，绝不删除源 exe 同级 data/（M-021）
  *   PF_DESKTOP_CDP_PORT  可选，指定 CDP 端口（默认取随机空闲端口）
  *   PF_DESKTOP_TIMEOUT_MS  可选，总超时（默认 90000）
  *   PF_DESKTOP_READY_TIMEOUT_MS  可选，首屏页面加载/渲染等待（默认 45000；冷启动/杀毒扫描较慢时可调大）
  *   PF_DESKTOP_BROWSER_ARGS  可选，追加到 WebView2 浏览器参数（如受限沙箱本地实测可加 --no-sandbox；CI 不需要）
  *   PF_FFMPEG_PATH  可选，经继承的 process.env 传给桌面应用（与 PATH 中的 ffmpeg 一起决定 pf_ffmpeg_probe 是否可用；
- *                   可用时追加 g) 组 4 项真实 ffmpeg 拼接正向断言，不可用时保持 38 项）
+ *                   可用时追加 g) 组 4 项真实 ffmpeg 拼接正向断言，不可用时保持 39 项）
  *
  * 用法：node scripts/smoke-desktop.mjs
  */
@@ -53,13 +54,17 @@ import os from 'node:os'
 import path from 'node:path'
 
 import { createChecker } from './_harness.mjs'
+import { assertSafeDesktopSandbox, createDesktopSandbox, removeDesktopSandbox } from './_desktop-sandbox.mjs'
 
 const ROOT = path.resolve(import.meta.dirname, '..')
-const EXE = path.resolve(
+const SOURCE_EXE = path.resolve(
   ROOT,
   process.env.PF_DESKTOP_EXE || path.join('src-tauri', 'target', 'debug', 'prompt-forge.exe'),
 )
-const DATA_DIR = path.join(path.dirname(EXE), 'data')
+// EXE / DATA_DIR 在 main() 中替换为 OS 临时沙箱内的副本路径；任何删除仅作用于经安全断言的沙箱目录（M-021）
+let EXE = SOURCE_EXE
+let DATA_DIR = ''
+let sandboxHandle = null
 // 正向路径固定测试数据（含非 UTF-8 字节 0x00/0x01/0x02/0xff/0xfe，验证裸字节 IPC 不解码为文本）
 const DOWNLOAD_TEST_NAME = 'e2e-chunk-test.bin'
 const DOWNLOAD_TEST_BYTES = Buffer.from([0, 1, 2, 255, 254, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79])
@@ -144,12 +149,7 @@ async function cleanup() {
     } catch {
       /* noop */
     }
-    // 尽力清理正向用例测试文件与临时 job 目录（随后仍整体删除 DATA_DIR）
     try {
-      fs.rmSync(path.join(DATA_DIR, 'downloads', DOWNLOAD_TEST_NAME), { force: true })
-      fs.rmSync(path.join(DATA_DIR, 'exports', 'jobs', ASSEMBLY_JOB), { recursive: true, force: true })
-      fs.rmSync(path.join(DATA_DIR, 'exports', REAL_FFMPEG_OUTPUT), { force: true })
-      fs.rmSync(path.join(DATA_DIR, 'exports', 'jobs', REAL_FFMPEG_JOB), { recursive: true, force: true })
       if (realFfmpegTmpDir) {
         fs.rmSync(realFfmpegTmpDir, { recursive: true, force: true })
         realFfmpegTmpDir = null
@@ -157,17 +157,22 @@ async function cleanup() {
     } catch {
       /* noop */
     }
-    // WebView2 子进程可能稍后才释放 data/ 目录句柄：有限重试删除
-    if (dataDirTouched) {
-      for (let i = 0; i < 6; i++) {
+    // 只清理我们创建的 OS 临时沙箱目录（整个沙箱连同其内部 data/ 与 exe 副本一起删除）；
+    // removeDesktopSandbox 内部先经 assertSafeDesktopSandbox 纯断言，绝不删除源 exe 同级 data/（M-021）。
+    if (sandboxHandle) {
+      const h = sandboxHandle
+      sandboxHandle = null
+      assertSafeDesktopSandbox(h)
+      for (let i = 0; i < 5; i++) {
         try {
-          await fsp.rm(DATA_DIR, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 })
-          break
+          removeDesktopSandbox(h)
+          if (!fs.existsSync(h.sandboxDir)) break
         } catch {
           await sleep(300)
         }
       }
     }
+    dataDirTouched = false
   })()
   return cleanupPromise
 }
@@ -299,11 +304,11 @@ async function connectCdp(cdpPort) {
 async function main() {
   console.log('\n桌面真机 GUI 冒烟（WebView2 CDP）\n')
 
-  if (!fs.existsSync(EXE)) {
-    check('桌面可执行文件存在', false, EXE)
+  if (!fs.existsSync(SOURCE_EXE)) {
+    check('桌面可执行文件存在', false, SOURCE_EXE)
     return
   }
-  check('桌面可执行文件存在', true, EXE)
+  check('桌面可执行文件存在', true, SOURCE_EXE)
 
   // 预留本地 HTTP 服务作为「私网目标」：若被拦截，它不应收到任何请求
   ssrfServer = http.createServer((_req, res) => {
@@ -319,9 +324,18 @@ async function main() {
   const ssrfPort = typeof ssrfAddr === 'object' && ssrfAddr ? ssrfAddr.port : 0
   const ssrfUrl = `http://127.0.0.1:${ssrfPort}/`
 
-  // 清理上次运行遗留的数据目录（绿色版 data/ 在 exe 同级）
+  // P1（M-021）：绝不清理源 exe 同级 data/；复制 exe 到 OS 临时沙箱目录并在沙箱内全新创建 data/
+  const sb = createDesktopSandbox(SOURCE_EXE)
+  sandboxHandle = sb
+  EXE = sb.exePath
+  DATA_DIR = sb.dataDir
+  assertSafeDesktopSandbox(sb)
   dataDirTouched = true
-  await fsp.rm(DATA_DIR, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }).catch(() => {})
+  check(
+    '运行环境位于独立临时沙箱（源目录 data/ 不被触碰）',
+    path.dirname(DATA_DIR) === sb.sandboxDir && sb.sandboxDir !== path.dirname(SOURCE_EXE),
+    sb.sandboxDir,
+  )
 
   // 正向路径前置：由 Node 侧写入下载目录测试文件（应用启动后即可被 pf_download_info / chunk 读取）
   await fsp.mkdir(path.join(DATA_DIR, 'downloads'), { recursive: true })
@@ -916,7 +930,7 @@ async function main() {
   )
   check('单实例：首个实例仍存活', appProc.exitCode === null, `exit=${appProc.exitCode ?? 'null'}`)
 
-  /* g) 可选真实 ffmpeg 正向（仅 probe available === true 时追加 4 项；无 ffmpeg 时总数保持 38 项） */
+  /* g) 可选真实 ffmpeg 正向（仅 probe available === true 时追加 4 项；无 ffmpeg 时总数保持 39 项） */
   if (ffmpegAvailable) {
     const ffmpegPath =
       typeof ffmpegProbeValue?.path === 'string' && ffmpegProbeValue.path.length > 0

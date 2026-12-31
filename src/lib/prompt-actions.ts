@@ -148,15 +148,9 @@ async function snapshotBefore(cur: Prompt, changeNote?: string) {
 
   if (plan === 'skip') return
   if (plan === 'merge' && last) {
-    await db.versions.put({
-      ...last,
-      title: cur.title,
-      content: cur.content,
-      negative: cur.negative,
-      messages: cur.messages,
-      changeNote,
-      createdAt: now,
-    })
+    // DEV-07：合并窗口内保留窗口起点的历史快照正文（不覆盖 title/content/negative/messages/createdAt）。
+    // 否则 ORIGINAL→EDIT_1→EDIT_2 会把 ORIGINAL 覆盖成 EDIT_1，回滚再也回不到窗口起点；
+    // 窗口到期后 planSnapshot 会返回 'create'，把当时的 cur 正文作为新一条版本快照落库。
     return
   }
 
@@ -275,7 +269,7 @@ export async function deleteForever(ids: string[]) {
   // 撤销要连版本历史与删除墓碑一起回滚，否则「彻底删除」在同步语义上仍不可逆
   pushUndoToast(before, translate(getLang(), 'domain.toast.deleted', { count: ids.length }), {
     versions: versionRows,
-    tombstoneIds: ids,
+    tombstoneRefs: ids.map((id) => ({ id, kind: 'prompt' as const })),
     runPresets: runPresetsSnap,
   })
 }

@@ -25,20 +25,15 @@ const SALT_BYTES = 16
 
 const enc = new TextEncoder()
 
+// 委托 base64.ts 单一编解码实现（M-047），保留 toBase64/fromBase64 导出名兼容现有签名模块与测试
+import { bytesToBase64, base64ToBytes } from './base64.ts'
+
 export function toBase64(bytes: Uint8Array): string {
-  let s = ''
-  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i])
-  return btoa(s)
+  return bytesToBase64(bytes)
 }
 
 export function fromBase64(text: string): Uint8Array<ArrayBuffer> {
-  const bin = atob(text)
-  // 显式用 ArrayBuffer 承载：TS 5.7 起 Uint8Array 默认是 ArrayBufferLike，
-  // 不能直接当 BufferSource 传给 WebCrypto（SharedArrayBuffer 不在接受范围内）
-  const buf = new ArrayBuffer(bin.length)
-  const out = new Uint8Array(buf)
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
-  return out
+  return base64ToBytes(text)
 }
 
 /** 签名载荷：除 auth 外的规范化 JSON。收发两端都按同一规则重算，键序差异不影响结果 */

@@ -97,6 +97,11 @@ export function ImportDialog({ open, onClose, groups }: Props) {
         onProgress: (done: number, total: number) => setProgress({ done, total }),
       }
       if (saveAsSource && parse.mode === 'url') {
+        // 防御性复核：预览来源 URL 必须与当前输入 URL 一致（手改 URL 未重抓时拒绝把 A 条目挂到 B 源，F-34）
+        if (!parse.fetchedUrl || parse.url.trim() !== parse.fetchedUrl.trim()) {
+          toast(t('import.toast.urlChangedRefetch'), 'error')
+          return
+        }
         // 只导入预览里勾选的条目，源本身做记录供后续一键同步。
         // 原来走 syncSource 会重新抓取并导入 URL 下全部条目，预览勾选形同虚设
         const s = await addSource({

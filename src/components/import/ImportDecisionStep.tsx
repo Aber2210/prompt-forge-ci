@@ -1,6 +1,8 @@
+import { useMemo } from 'react'
 import { Database } from 'lucide-react'
 import type { Group, PromptType } from '../../lib/types.ts'
 import { PROMPT_TYPES, promptTypeLabel } from '../../lib/prompt-meta.ts'
+import { buildGroupPathMap } from '../../lib/utils.ts'
 import { Checkbox, Input, Label, Progress, Select } from '../ui.tsx'
 import { useI18n } from '../../hooks/useI18n.ts'
 
@@ -53,6 +55,7 @@ export function ImportDecisionStep({
   progress,
 }: Props) {
   const { t } = useI18n()
+  const groupPaths = useMemo(() => buildGroupPathMap(groups), [groups])
 
   return (
     <div className="space-y-3">
@@ -66,19 +69,25 @@ export function ImportDecisionStep({
 
       <div className="grid grid-cols-2 gap-3">
         <div>
-          <Label>{t('import.decision.groupLabel')}</Label>
-          <Select value={groupId} onChange={(e) => onGroupIdChange(e.target.value)} className="w-full">
+          <Label htmlFor="import-target-group">{t('import.decision.groupLabel')}</Label>
+          <Select
+            id="import-target-group"
+            value={groupId}
+            onChange={(e) => onGroupIdChange(e.target.value)}
+            className="w-full"
+          >
             <option value="">{t('sidebar.nav.ungrouped')}</option>
             {groups.map((g) => (
               <option key={g.id} value={g.id}>
-                {g.name}
+                {groupPaths.get(g.id) || g.name}
               </option>
             ))}
           </Select>
         </div>
         <div>
-          <Label>{t('import.decision.groupMode')}</Label>
+          <Label htmlFor="import-group-mode">{t('import.decision.groupMode')}</Label>
           <Select
+            id="import-group-mode"
             value={groupMode}
             onChange={(e) => onGroupModeChange(e.target.value as 'fixed' | 'auto' | 'none')}
             className="w-full"
@@ -89,16 +98,18 @@ export function ImportDecisionStep({
           </Select>
         </div>
         <div>
-          <Label>{t('import.decision.extraTags')}</Label>
+          <Label htmlFor="import-extra-tags">{t('import.decision.extraTags')}</Label>
           <Input
+            id="import-extra-tags"
             value={extraTags}
             onChange={(e) => onExtraTagsChange(e.target.value)}
             placeholder={t('import.decision.extraTagsPlaceholder')}
           />
         </div>
         <div>
-          <Label>{t('import.decision.typeOverride')}</Label>
+          <Label htmlFor="import-type-override">{t('import.decision.typeOverride')}</Label>
           <Select
+            id="import-type-override"
             value={typeOverride}
             onChange={(e) => onTypeOverrideChange(e.target.value as PromptType | '')}
             className="w-full"
@@ -123,8 +134,8 @@ export function ImportDecisionStep({
         )}
         {saveAsSource && mode === 'url' && (
           <div className="col-span-2">
-            <Label>{t('import.decision.sourceName')}</Label>
-            <Input value={sourceName} onChange={(e) => onSourceNameChange(e.target.value)} />
+            <Label htmlFor="import-source-name">{t('import.decision.sourceName')}</Label>
+            <Input id="import-source-name" value={sourceName} onChange={(e) => onSourceNameChange(e.target.value)} />
           </div>
         )}
       </div>

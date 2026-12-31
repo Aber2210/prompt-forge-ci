@@ -85,7 +85,11 @@ check('manifest：格式与版本', m.format === 'prompt-forge-project' && m.ver
 const csv = manifestToCsv(m)
 check('CSV：引用标题入列', csv.includes('提示词甲'))
 const lines = csv.split('\n')
-check('CSV：表头 + 两行', lines.length === 3 && lines[0].startsWith('镜号,时长(秒)'))
+check(
+  'CSV：带 UTF-8 BOM 的表头 + 两行',
+  lines.length === 3 && lines[0].startsWith('\uFEFF镜号,时长(秒)'),
+  lines[0]?.slice(0, 20),
+)
 check('CSV：公式注入防御', csv.includes(`'=cmd`), csv.slice(0, 60))
 check('CSV：资产 uri 入列', lines[1].includes('opfs:/assets/prj_1/a1.png'))
 

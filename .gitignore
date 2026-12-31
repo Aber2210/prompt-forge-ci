@@ -17,3 +17,6 @@ coverage/
 
 # 性能基准趋势产物（check-perf.mjs 每次运行生成，CI 以 artifact 上传）
 perf-report.json
+
+# TPIR 评审与复评本地产物（冻结证据与临时运行副本不入库）
+_tpir/

@@ -13,12 +13,12 @@ export {
   invalidateWebdavConfigCache,
   isConfigured,
   saveWebdavConfig,
+  testWebdavDraft,
 } from './sync-config.ts'
-export { parseSyncBundle, parseSyncBundleDetailed } from './sync-parse.ts'
+export { parseSyncBundleDetailed } from './sync-parse.ts'
 export { applyBundle } from './sync-apply.ts'
 export {
   listBackups,
-  testWebdav,
   syncNow,
   UNSIGNED_RESTORE_CONFIRM,
   restoreBackup,

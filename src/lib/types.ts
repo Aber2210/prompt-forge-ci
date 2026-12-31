@@ -313,6 +313,17 @@ export interface Source {
   lastSyncAt?: number
   lastSyncStatus?: 'idle' | 'ok' | 'error'
   lastSyncMessage?: string
+  /** 结构化源同步摘要标记（与 lastSyncParams 配合在渲染时按当前语言生成文本，切语言不重同步） */
+  lastSyncKey?: string | null
+  lastSyncParams?: {
+    added?: number
+    updated?: number
+    skipped?: number
+    conflicted?: number
+    parseNote?: string
+    pruned?: number
+    crossSkipped?: number
+  } | null
   lastSyncAdded?: number
   lastSyncUpdated?: number
   /**
@@ -321,6 +332,8 @@ export interface Source {
    * IndexedDB 中该字段清空；内存中只作为表单输入/浏览器降级值。
    */
   headers?: string
+  /** 非 vault 路径记录保存请求头时绑定的来源（scheme://host:port），URL 来源变化后拒绝沿用防外泄 */
+  headersOrigin?: string
   description?: string
   createdAt: number
   updatedAt?: number
@@ -337,6 +350,8 @@ export interface Tombstone {
   deletedAt: number
   /** 发起删除的设备 */
   deviceId?: string
+  /** 仅本地存储辅助字段：裸实体 id（存储行 id 为 kind+SEP+rawId）；线格式导出会剥离 */
+  entityId?: string
 }
 
 /** 上传到 WebDAV 的同步包 */
@@ -409,6 +424,8 @@ export interface WebdavConfig {
   passphrase?: string
   /** 允许单次同步删除超过阈值（默认 false：超过 30% 或 20 条即暂停） */
   allowBulkDelete?: boolean
+  /** 仅「测试连接」临时传入的 vault 凭据引用（测试后清理），绝不写回 settings 持久化 */
+  transientAuthRefs?: string[]
 }
 
 /** 远端文件元信息（来自 PROPFIND） */
@@ -447,6 +464,8 @@ export interface UndoEvent {
   versions?: PromptVersion[]
   /** 该操作写入的删除墓碑 id：撤销时必须清掉，否则下次同步会把删除传播出去 */
   tombstoneIds?: string[]
+  /** 带实体类型的墓碑引用（撤销按 kind+裸 id 精确清墓碑，不跨 kind 误删） */
+  tombstoneRefs?: { kind: EntityKind; id: string }[]
   /** 彻底删除时连带删掉的 runPresets 设置键值对，撤销时一并还原 */
   runPresets?: Record<string, unknown>[]
   /** 删除分组时连带删掉的分组行，撤销时一并还原 */

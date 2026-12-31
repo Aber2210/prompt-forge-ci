@@ -4,6 +4,7 @@
  */
 import type { PromptMessage, PromptType, PromptVariable, RawPrompt } from './types.ts'
 import { normalizeRating } from './rating.ts'
+import { sanitizeParams } from './utils.ts'
 
 /* ---------------- 字段映射 ---------------- */
 
@@ -194,6 +195,30 @@ export function objectToRaw(
   const title = tE?.value
   const content = cE?.value
 
+  // 生成参数 params（F-16/M-063）：JSON 对象直取（pickFieldEntry 会跳过 object），CSV/字符串 JSON 解析后统一 sanitizeParams
+  const paramsKey = Object.keys(obj).find((k) => FIELD_PATTERNS.params.test(k.trim()))
+  let params: Record<string, string | number> | undefined
+  if (paramsKey !== undefined) {
+    let pv: unknown = obj[paramsKey]
+    if (typeof pv === 'string') {
+      const rawStr = (unescapeCsv ? csvUnescape(pv) : pv).trim()
+      if (rawStr.startsWith('{')) {
+        try {
+          pv = JSON.parse(rawStr)
+        } catch {
+          pv = undefined
+        }
+      } else {
+        pv = undefined
+      }
+    }
+    const cleaned = sanitizeParams(pv)
+    if (cleaned && Object.keys(cleaned).length) {
+      params = cleaned
+      rec('params', { key: paramsKey })
+    }
+  }
+
   // 多轮消息（与原 obj.messages ?? obj.conversation ?? obj.chat 的取值语义一致）
   let messages: PromptMessage[] | undefined
   let msgs: unknown
@@ -237,7 +262,7 @@ export function objectToRaw(
       const v = obj[k]
       if (typeof v === 'string' && v.length > 20) {
         rec('content', { key: k })
-        return { title: k, content: v }
+        return { title: k, content: v, ...(params ? { params } : {}) }
       }
     }
     return null
@@ -305,6 +330,7 @@ export function objectToRaw(
     rating: normalizeRating(parseNumber(ratingE?.value)),
     notes: notesE?.value,
     variables,
+    params,
     status: parseStatus(statusE?.value),
     pinned: parseBool(pinnedE?.value),
     favorite: parseBool(favE?.value),

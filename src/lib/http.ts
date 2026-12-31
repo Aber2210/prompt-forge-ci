@@ -54,8 +54,8 @@ export function resolveProxyMode<T extends string>(mode: T, native = HAS_NATIVE_
 export interface HostAllowlist {
   /** 登记用户配置的生成服务 URL 主机（独立于私网 WebDAV 开关） */
   allowHostForTrustedEndpoint: (rawUrl: string) => Promise<void>
-  /** 设置用户开关：是否允许私网 WebDAV。关闭时清空已登记主机，避免历史登记残留。 */
-  setAllowPrivate: (v: boolean) => void
+  /** 设置用户开关：是否允许私网 WebDAV。关闭时清空已登记主机；返回推送落盘 Promise（可 await）。 */
+  setAllowPrivate: (v: boolean) => Promise<void>
   getAllowPrivate: () => boolean
   /** 登记一个允许私网访问的主机名（仅 WebDAV 请求在发出前调用；需 await 保证 Rust 侧已落地） */
   allowPrivateForHost: (host: string) => Promise<void>
@@ -63,14 +63,10 @@ export interface HostAllowlist {
   isKnownAllowedHost: (rawUrl: string) => boolean
 }
 
-/** 默认推送实现：把白名单全量推给 Rust；浏览器端无操作。失败时保持拒绝（fail-closed）。 */
+/** 默认推送实现：把白名单全量推给 Rust；浏览器端无操作。失败向上抛给队列以便保持 fail-closed。 */
 async function pushHostsToRust(hosts: string[]): Promise<void> {
-  try {
-    const { invoke } = await import('@tauri-apps/api/core')
-    await invoke('pf_set_allowed_hosts', { hosts })
-  } catch {
-    /* Rust 侧未就绪或用户拒绝时不放行 */
-  }
+  const { invoke } = await import('@tauri-apps/api/core')
+  await invoke('pf_set_allowed_hosts', { hosts })
 }
 
 /**
@@ -85,19 +81,50 @@ export function createHostAllowlist(
   const allowedPrivateHosts = new Set<string>()
   // 用户显式配置的生成服务（本地 ComfyUI 桥接 / 自建服务）主机：独立于「允许私网 WebDAV」开关
   const trustedEndpointHosts = new Set<string>()
+  // Rust 侧最近一次成功确认生效的主机集合（用于 isKnownAllowedHost，避免把被拒主机当成可用）
+  let confirmedHosts = new Set<string>()
+  // 串行推送队列：空闲时同步立即启动 push（保持非重叠调用即时可观测），在途期间后续推送严格按序排队
+  let pendingCount = 0
+  let tail: Promise<void> = Promise.resolve()
 
-  const pushAllowedHosts = async (): Promise<void> => {
-    if (!isTauri) return
-    const hosts = [...(allowPrivateGlobal ? [...allowedPrivateHosts] : []), ...trustedEndpointHosts]
-    await push(hosts)
+  const schedulePush = (): Promise<void> => {
+    if (!isTauri) return Promise.resolve()
+    const snapshot = [...(allowPrivateGlobal ? [...allowedPrivateHosts] : []), ...trustedEndpointHosts]
+    const run = async () => {
+      try {
+        await push(snapshot)
+        confirmedHosts = new Set(snapshot)
+      } catch {
+        // 推送被拒/失败：保持 confirmedHosts 为上次成功集合（fail-closed），JS 查询不会误判被拒主机可用
+      }
+    }
+    const onSettled = () => {
+      pendingCount--
+    }
+    if (pendingCount === 0) {
+      pendingCount = 1
+      const p = run()
+      tail = p.then(onSettled, onSettled)
+      return p
+    }
+    pendingCount++
+    const p = tail.then(run)
+    tail = p.then(onSettled, onSettled)
+    return p
   }
 
-  const hostOfUrl = (rawUrl: string): string => {
-    const raw = (rawUrl ?? '').trim()
-    if (!raw) return ''
+  // DEV-05：白名单键统一为规范 host:port（含显式端口与默认 80/443，IPv6 保留方括号），
+  // 不再按纯主机名放行，避免批准 8189 后同主机其它端口也被当作已放行。
+  const authorityOf = (rawInput: string): string => {
+    const raw = (rawInput ?? '').trim()
+    if (!raw || raw.includes(' ') || raw.includes('@')) return ''
     try {
-      const u = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`)
-      return u.hostname.trim().toLowerCase()
+      const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)
+      const u = new URL(hasScheme ? raw : `http://${raw}`)
+      if (!u.hostname) return ''
+      const host = u.hostname.trim().toLowerCase().replace(/\.$/, '')
+      const port = u.port || (u.protocol === 'https:' ? '443' : '80')
+      return `${host}:${port}`
     } catch {
       return ''
     }
@@ -106,32 +133,29 @@ export function createHostAllowlist(
   return {
     allowHostForTrustedEndpoint: async (rawUrl) => {
       if (!isTauri) return
-      try {
-        const h = hostOfUrl(rawUrl)
-        if (!h) return
-        trustedEndpointHosts.add(h)
-        await pushAllowedHosts()
-      } catch {
-        /* 非法地址不登记 */
-      }
+      const h = authorityOf(rawUrl)
+      if (!h) return
+      trustedEndpointHosts.add(h)
+      await schedulePush()
     },
-    setAllowPrivate: (v) => {
+    setAllowPrivate: async (v) => {
       allowPrivateGlobal = v
       if (!v) allowedPrivateHosts.clear()
-      void pushAllowedHosts()
+      await schedulePush()
     },
     getAllowPrivate: () => allowPrivateGlobal,
     allowPrivateForHost: async (host) => {
-      const h = host.trim().toLowerCase()
+      // host 参数支持 host:port 或完整 URL（推荐由 URL 携带显式/默认端口）
+      const h = authorityOf(host)
       if (!h) return
       allowedPrivateHosts.add(h)
-      await pushAllowedHosts()
+      await schedulePush()
     },
     isKnownAllowedHost: (rawUrl) => {
       if (!isTauri) return false
-      const h = hostOfUrl(rawUrl)
+      const h = authorityOf(rawUrl)
       if (!h) return false
-      return trustedEndpointHosts.has(h) || (allowPrivateGlobal && allowedPrivateHosts.has(h))
+      return confirmedHosts.has(h)
     },
   }
 }
@@ -182,23 +206,9 @@ export function decodePfFetchFrame(frame: ArrayBuffer): { meta: PfFetchMeta; bod
   return { meta, body: bodyStart === frame.byteLength ? null : new Uint8Array(frame, bodyStart) }
 }
 
-/** Uint8Array → base64（分块拼接，避免大 body 一次性 String.fromCharCode 爆栈） */
-export function bytesToBase64(bytes: Uint8Array): string {
-  let bin = ''
-  const CHUNK = 0x8000
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK))
-  }
-  return btoa(bin)
-}
-
-/** base64 → Uint8Array（返回类型显式 <ArrayBuffer>，可直接作为 Response 的 BodyInit） */
-export function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
-  const bin = atob(b64)
-  const bytes = new Uint8Array(bin.length)
-  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
-  return bytes
-}
+// 共享 base64 编解码单一实现（M-047：消除与 bundle-crypto/syncauth 的重复实现）；此处保留原名导出兼容既有调用方
+import { bytesToBase64, base64ToBytes } from './base64.ts'
+export { bytesToBase64, base64ToBytes }
 
 /** 把 RequestInit 的 headers 归一成 Rust 命令吃的键值对数组 */
 function normalizeHeaders(h: HeadersInit | undefined): [string, string][] {

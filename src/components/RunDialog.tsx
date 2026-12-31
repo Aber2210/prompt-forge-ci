@@ -54,12 +54,12 @@ export function RunDialog({ allPrompts }: { allPrompts?: Prompt[] }) {
     [lookupIndex],
   )
 
-  // 先展开 include，再从 composed 提取变量（含 include 引入的变量和 negative 里的变量）
-  const composed = useMemo(() => {
+  // 先展开 include，再同时返回 ambiguousRefs（同一次计算产出，不再跨 useMemo 读 ref 形成隐式依赖）
+  const { composed, ambiguousRefs } = useMemo(() => {
     ambiguousSet.current.clear()
-    return prompt ? resolveIncludes(prompt, lookup) : null
+    const c = prompt ? resolveIncludes(prompt, lookup) : null
+    return { composed: c, ambiguousRefs: [...ambiguousSet.current] }
   }, [prompt, lookup])
-  const ambiguousRefs = useMemo(() => [...ambiguousSet.current], [composed])
 
   const fields = useMemo(() => (composed ? collectRunFields(composed) : []), [composed])
   const result = useMemo(() => (composed ? renderRun(composed, values) : null), [composed, values])

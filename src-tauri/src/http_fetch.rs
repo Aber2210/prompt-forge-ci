@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::net_guard::{
     allowed_host_for, base_http_client, check_target, is_safe_cross_origin_header,
@@ -51,6 +51,36 @@ pub(crate) fn start_fetch_frame(meta_json: &[u8]) -> Vec<u8> {
     frame
 }
 
+fn reusable_body(bytes: Vec<u8>) -> Option<reqwest::Body> {
+    if bytes.is_empty() {
+        None
+    } else {
+        Some(reqwest::Body::from(bytes))
+    }
+}
+
+/// 链级总超时剩余时间：已过截止或零剩余返回 None（M-028 重定向不重置整体超时）。
+pub(crate) fn remaining_chain_timeout(deadline: Instant, now: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(now)
+        .filter(|d| !d.is_zero())
+}
+
+/// 计算下一跳方法及是否丢体，再据此判定跨源非 GET/HEAD 拦截（M-029/F-11）。
+/// 303 任意方法、301/302 POST 先转 GET 丢体后已安全，跨源不再按旧 POST 误拒；307/308 原样保留方法仍拒绝跨源非 GET/HEAD。
+pub(crate) fn plan_redirect_step(
+    status: u16,
+    cur_method: &str,
+    same_origin: bool,
+) -> Result<(String, bool), String> {
+    let rewritten = redirect_method(status, cur_method);
+    let effective_method = rewritten.unwrap_or(cur_method);
+    if !same_origin && effective_method != "GET" && effective_method != "HEAD" {
+        return Err("跨源重定向被拒绝（非 GET/HEAD 请求不跟随，防止请求体外泄）".to_string());
+    }
+    Ok((effective_method.to_string(), rewritten.is_some()))
+}
+
 /// 前端取消请求时 Rust 侧返回的固定错误前缀（前端映射为 AbortError）
 pub(crate) const FETCH_CANCELED_ERR: &str = "PF_FETCH_CANCELED";
 
@@ -85,7 +115,8 @@ impl CancelFlag {
 
 #[derive(Default)]
 pub(crate) struct CancelState {
-    pub(crate) active: HashMap<String, Arc<CancelFlag>>,
+    /// 同一调用方 request_id 并发请求各自持有独立 flag 列表，避免相互覆盖与误删（M-026）
+    pub(crate) active: HashMap<String, Vec<Arc<CancelFlag>>>,
     /// pf_abort 先于 pf_fetch 到达时的预取消槽（IPC 乱序兜底）
     pub(crate) pre: Vec<String>,
 }
@@ -105,7 +136,14 @@ pub(crate) struct CancelGuard {
 impl Drop for CancelGuard {
     fn drop(&mut self) {
         if let Ok(mut state) = cancel_state().lock() {
-            state.active.remove(&self.id);
+            let mut remove_key = false;
+            if let Some(flags) = state.active.get_mut(&self.id) {
+                flags.retain(|f| !Arc::ptr_eq(f, &self.flag));
+                remove_key = flags.is_empty();
+            }
+            if remove_key {
+                state.active.remove(&self.id);
+            }
         }
     }
 }
@@ -117,7 +155,11 @@ pub(crate) fn register_cancel(request_id: &str) -> CancelGuard {
             state.pre.remove(pos);
             flag.cancel();
         }
-        state.active.insert(request_id.to_string(), flag.clone());
+        state
+            .active
+            .entry(request_id.to_string())
+            .or_default()
+            .push(flag.clone());
     }
     CancelGuard {
         id: request_id.to_string(),
@@ -127,9 +169,13 @@ pub(crate) fn register_cancel(request_id: &str) -> CancelGuard {
 
 pub(crate) fn abort_request(request_id: &str) {
     if let Ok(mut state) = cancel_state().lock() {
-        if let Some(flag) = state.active.get(request_id) {
-            flag.cancel();
-            return;
+        if let Some(flags) = state.active.get(request_id) {
+            if !flags.is_empty() {
+                for f in flags {
+                    f.cancel();
+                }
+                return;
+            }
         }
         // 请求尚未注册：记下预取消，注册时立即生效；容量上限防止异常调用无限堆积
         if state.pre.len() < 256 && !state.pre.iter().any(|x| x == request_id) {
@@ -164,11 +210,25 @@ where
     .await
 }
 
+/// 在 with_cancel 之上叠加截止时间（tokio::time::timeout）：无论阻塞任务/慢 IO 何时结束，
+/// budget 一到立即返回 timeout_msg，取消仍走 with_cancel 的 waker 即时唤醒（DEV-10）。
+pub(crate) async fn run_cancellable_deadline<T, F>(
+    flag: &Arc<CancelFlag>,
+    fut: F,
+    budget: Duration,
+    timeout_msg: &str,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    match tokio::time::timeout(budget, with_cancel(flag, fut)).await {
+        Ok(res) => res,
+        Err(_) => Err(timeout_msg.to_string()),
+    }
+}
+
 fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
-    use base64::Engine as _;
-    base64::engine::general_purpose::STANDARD
-        .decode(s)
-        .map_err(|e| format!("请求体 base64 解码失败：{e}"))
+    crate::ipc_payload::base64_decode(s, "请求体 base64 解码失败")
 }
 
 /// 域名目标：把校验后的解析结果锁定到连接层（`resolve_to_addrs` 只锁 IP，保留域名做 TLS SNI/证书校验）。
@@ -244,35 +304,7 @@ fn ensure_body_limit(len: usize) -> Result<(), String> {
     }
 }
 
-fn decode_meta_header(value: &str) -> Result<PfFetchArgs, String> {
-    // base64 长度上限先行判断：超限时不分配解码缓冲
-    if value.len() > MAX_FETCH_META_BYTES.div_ceil(3) * 4 {
-        return Err("pf_fetch 元数据过大".to_string());
-    }
-    let bytes = base64_decode(value).map_err(|e| format!("pf_fetch 元数据头无效：{e}"))?;
-    if bytes.len() > MAX_FETCH_META_BYTES {
-        return Err("pf_fetch 元数据过大".to_string());
-    }
-    serde_json::from_slice(&bytes).map_err(|e| format!("pf_fetch 元数据不是合法 JSON：{e}"))
-}
-
-/// postMessage 回退路径：Tauri 会把 raw payload 序列化成 JSON 数字数组再传过来。
-fn parse_json_bytes_array(v: &serde_json::Value) -> Result<Vec<u8>, String> {
-    let arr = v
-        .as_array()
-        .ok_or_else(|| "pf_fetch 回退载荷不是字节数组".to_string())?;
-    ensure_body_limit(arr.len())?;
-    let mut bytes = Vec::with_capacity(arr.len());
-    for item in arr {
-        let b = item
-            .as_u64()
-            .and_then(|n| u8::try_from(n).ok())
-            .ok_or_else(|| "pf_fetch 回退载荷含非法字节".to_string())?;
-        bytes.push(b);
-    }
-    Ok(bytes)
-}
-
+// postMessage 回退路径说明：Tauri 会把 raw payload 序列化成 JSON 数字数组再传过来。
 /// 旧 JSON 形态（兼容既有调用/烟测/超长元数据回退）：`{ method, url, headers, body: base64|null, ... }`。
 fn parse_legacy_json(v: &serde_json::Value) -> Result<(PfFetchArgs, Vec<u8>), String> {
     let obj = v
@@ -307,26 +339,19 @@ fn parse_fetch_payload(
     body: &InvokeBody,
     headers: &HeaderMap,
 ) -> Result<(PfFetchArgs, Vec<u8>), String> {
-    let meta_header = headers.get(FETCH_META_HEADER);
+    if let Some((meta, data)) = crate::ipc_payload::extract_meta_and_body::<PfFetchArgs>(
+        body,
+        headers,
+        FETCH_META_HEADER,
+        MAX_FETCH_META_BYTES,
+        "pf_fetch",
+        &ensure_body_limit,
+    )? {
+        return Ok((meta, data.into_owned()));
+    }
     match body {
-        InvokeBody::Raw(bytes) => {
-            let raw = meta_header
-                .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| "pf_fetch 原始请求体缺少元数据头 x-pf-fetch-meta".to_string())?;
-            let meta = decode_meta_header(raw)?;
-            ensure_body_limit(bytes.len())?;
-            Ok((meta, bytes.clone()))
-        }
-        InvokeBody::Json(v) => match meta_header {
-            Some(hv) => {
-                let raw = hv
-                    .to_str()
-                    .map_err(|_| "pf_fetch 元数据头不是合法 ASCII".to_string())?;
-                let meta = decode_meta_header(raw)?;
-                Ok((meta, parse_json_bytes_array(v)?))
-            }
-            None => parse_legacy_json(v),
-        },
+        InvokeBody::Json(v) => parse_legacy_json(v),
+        InvokeBody::Raw(_) => Err("pf_fetch 原始请求体缺少元数据头".to_string()),
     }
 }
 
@@ -384,27 +409,51 @@ pub async fn pf_fetch(request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Re
         cur_headers.append(name, value);
     }
 
-    let mut cur_body = if body_vec.is_empty() {
-        None
-    } else {
-        Some(body_vec)
-    };
+    // 请求模板仅持有一份 Reusable Body；每跳用公开的 Request::try_clone() 以引用计数 O(1) 克隆共享底层缓冲，
+    // 避免跨重定向每跳深拷 Vec<u8>（M-025）；不绑定具体 Client，保证下一跳仍用当跳 pinned client 执行。
     let mut cur_method = method_up;
+    let mut req_template = reqwest::Request::new(
+        reqwest::Method::from_bytes(cur_method.as_bytes())
+            .map_err(|e| format!("非法 HTTP 方法：{e}"))?,
+        cur_url.clone(),
+    );
+    if let Some(b) = reusable_body(body_vec) {
+        *req_template.body_mut() = Some(b);
+    }
 
     // 关掉 reqwest 自动跟跳：重定向每一跳都要重新过目标校验，跨源跳转还要丢鉴权头。
     // base client 全局共享复用连接池；超时按请求链设置（retry 不重置整体超时语义）。
     let base_client = base_http_client()?;
+
+    // 请求链统一截止时间（跨重定向不重置总超时，M-028）
+    let chain_deadline = Instant::now() + req_timeout;
 
     for hop in 0..=MAX_REDIRECTS {
         // 逐跳重新查白名单：重定向到未登记的主机时，私网拦截立即恢复。
         // check_target 内的 DNS 解析是同步阻塞调用，放进 blocking 线程池，避免卡住 async 运行时。
         let allow_host = allowed_host_for(&cur_url);
         let check_url = cur_url.clone();
-        let ips = tauri::async_runtime::spawn_blocking(move || {
-            check_target(&check_url, allow_host.as_deref())
-        })
-        .await
-        .map_err(|e| format!("目标校验任务失败：{e}"))??;
+        let check_fut = async move {
+            tauri::async_runtime::spawn_blocking(move || {
+                check_target(&check_url, allow_host.as_deref())
+            })
+            .await
+            .map_err(|e| format!("目标校验任务失败：{e}"))?
+        };
+        // DEV-10：DNS/目标校验阶段纳入取消与剩余链总超时约束（慢 DNS 不再无限阻塞取消与链超时）
+        let budget = remaining_chain_timeout(chain_deadline, Instant::now()).ok_or_else(|| {
+            format!(
+                "请求超时（重定向链总耗时超过 {}ms）",
+                req_timeout.as_millis()
+            )
+        })?;
+        let ips = run_cancellable_deadline(
+            &cancel_flag,
+            check_fut,
+            budget,
+            "DNS/目标校验超时（超过重定向链剩余时间）",
+        )
+        .await?;
         if cancel_flag.is_canceled() {
             return Err(FETCH_CANCELED_ERR.to_string());
         }
@@ -412,8 +461,18 @@ pub async fn pf_fetch(request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Re
             .map_err(|e| format!("非法 HTTP 方法：{e}"))?;
         // 域名目标：把解析结果锁定到连接层（resolve_to_addrs 只锁 IP，保留域名做 TLS SNI/证书校验）
         let client = hop_client_for_url(&cur_url, &ips, &base_client)?;
-        let mut rb = client.request(method, cur_url.clone());
-        rb = rb.timeout(req_timeout);
+        let Some(hop_timeout) = remaining_chain_timeout(chain_deadline, Instant::now()) else {
+            return Err(format!(
+                "请求超时（重定向链总耗时超过 {}ms）",
+                req_timeout.as_millis()
+            ));
+        };
+        let mut hop_req = req_template
+            .try_clone()
+            .ok_or_else(|| "请求体不可复用，无法跟随重定向".to_string())?;
+        *hop_req.method_mut() = method;
+        *hop_req.url_mut() = cur_url.clone();
+        *hop_req.timeout_mut() = Some(hop_timeout);
         // 每一跳重新按来源注入凭据：只有目标 origin 与绑定完全一致才附加 Authorization /
         // 自定义头；跨源重定向后 cur_headers 已剥离敏感头，这里也不会再注入。
         let hop_headers = build_hop_headers(
@@ -422,18 +481,19 @@ pub async fn pf_fetch(request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Re
             &auth_secrets,
             auth_username.as_deref(),
         )?;
-        rb = rb.headers(hop_headers);
-        if let Some(b) = &cur_body {
-            rb = rb.body(b.clone());
-        }
+        *hop_req.headers_mut() = hop_headers;
         let mut resp = with_cancel(&cancel_flag, async {
-            rb.send().await.map_err(|e| format!("请求失败：{e}"))
+            client
+                .execute(hop_req)
+                .await
+                .map_err(|e| format!("请求失败：{e}"))
         })
         .await?;
 
         let status = resp.status();
         if !status.is_redirection() {
-            if let Some(len) = resp.content_length() {
+            let content_len = resp.content_length();
+            if let Some(len) = content_len {
                 if len > MAX_SYNC_BODY_BYTES as u64 {
                     return Err("响应体超过 64MB 上限".to_string());
                 }
@@ -452,9 +512,16 @@ pub async fn pf_fetch(request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Re
             let meta_json =
                 serde_json::to_vec(&meta).map_err(|e| format!("响应元数据序列化失败：{e}"))?;
             let mut frame = start_fetch_frame(&meta_json);
+            // 按 content-length 预留完整帧容量（M-025），避免读体过程反复扩容拷贝前缀
+            if let Some(len) = content_len {
+                frame.reserve(len.min(MAX_SYNC_BODY_BYTES as u64) as usize);
+            }
             let body_start = frame.len();
             // 流式累计读：无 content-length（chunked）时也超限即断，直接追加进帧（唯一一次拷贝）
             loop {
+                if Instant::now() >= chain_deadline {
+                    return Err("请求超时（重定向链总耗时超限）".to_string());
+                }
                 let next = with_cancel(&cancel_flag, async {
                     resp.chunk().await.map_err(|e| format!("读取响应失败：{e}"))
                 })
@@ -479,21 +546,17 @@ pub async fn pf_fetch(request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Re
         let next = cur_url
             .join(loc)
             .map_err(|e| format!("重定向 URL 无效：{e}"))?;
-        // 跨源重定向：非 GET/HEAD 直接拒绝。
-        // 307/308 会原样重发请求体，而请求体可能是整库 JSON（同步包 / 备份 / 导入内容）；
-        // 只剥 Authorization 而保留 body，等于把全部提示词送到重定向目标。
-        if next.origin() != cur_url.origin() {
-            if cur_method != "GET" && cur_method != "HEAD" {
-                return Err(
-                    "跨源重定向被拒绝（非 GET/HEAD 请求不跟随，防止请求体外泄）".to_string()
-                );
-            }
+        // 先按 redirect_method 计算下一跳方法（303/302 POST 转 GET 丢体），再判跨源非 GET/HEAD 拦截（M-029/F-11）
+        let same_origin = next.origin() == cur_url.origin();
+        let (next_method, drop_body) =
+            plan_redirect_step(status.as_u16(), &cur_method, same_origin)?;
+        if !same_origin {
             strip_unsafe_cross_origin_headers(&mut cur_headers);
         }
-        // 303 一律转 GET 并丢体；301/302 仅对 POST 这样做（与其他客户端一致）
-        if let Some(new_method) = redirect_method(status.as_u16(), &cur_method) {
-            cur_method = new_method.to_string();
-            cur_body = None;
+        cur_method = next_method;
+        if drop_body {
+            *req_template.body_mut() = None;
+            strip_entity_headers_on_body_drop(&mut cur_headers);
         }
         cur_url = next;
     }
@@ -504,6 +567,102 @@ pub async fn pf_fetch(request: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Re
 mod tests {
     use super::*;
     use base64::Engine as _;
+
+    #[test]
+    fn n87_duplicate_request_id_inflight_not_overwritten_or_wrongly_removed() {
+        // 场景 1：同 id 两个请求同时在途时，abort 必须取消全部在途 flag（旧实现只保留后注册者）
+        let a1 = register_cancel("n87_dup_abort_same");
+        let a2 = register_cancel("n87_dup_abort_same");
+        assert!(!a1.flag.is_canceled() && !a2.flag.is_canceled());
+        abort_request("n87_dup_abort_same");
+        assert!(
+            a1.flag.is_canceled(),
+            "同 id 前一个请求的 flag 也必须被 abort 取消"
+        );
+        assert!(
+            a2.flag.is_canceled(),
+            "同 id 后一个请求的 flag 也必须被 abort 取消"
+        );
+        drop(a1);
+        drop(a2);
+        assert!(!cancel_state()
+            .lock()
+            .unwrap()
+            .active
+            .contains_key("n87_dup_abort_same"));
+
+        // 场景 2：先注册的先结束 drop，不能把同 id 后注册仍在途的取消项一并删掉
+        let b1 = register_cancel("n87_dup_drop_order");
+        let b2 = register_cancel("n87_dup_drop_order");
+        let b2_flag = b2.flag.clone();
+        drop(b1);
+        assert!(
+            cancel_state()
+                .lock()
+                .unwrap()
+                .active
+                .contains_key("n87_dup_drop_order"),
+            "先结束的 guard 不能把同 id 仍在途的后续请求删掉（M-026）"
+        );
+        abort_request("n87_dup_drop_order");
+        assert!(b2_flag.is_canceled(), "仍在途的 b2 仍应可被 abort 取消");
+        drop(b2);
+        assert!(!cancel_state()
+            .lock()
+            .unwrap()
+            .active
+            .contains_key("n87_dup_drop_order"));
+    }
+
+    #[test]
+    fn n87_redirect_method_rewrite_before_cross_origin_guard() {
+        assert_eq!(
+            plan_redirect_step(303, "POST", false).unwrap(),
+            ("GET".to_string(), true)
+        );
+        assert_eq!(
+            plan_redirect_step(302, "POST", false).unwrap(),
+            ("GET".to_string(), true)
+        );
+        assert_eq!(
+            plan_redirect_step(303, "PROPFIND", false).unwrap(),
+            ("GET".to_string(), true)
+        );
+        assert!(plan_redirect_step(307, "POST", false).is_err());
+        assert!(plan_redirect_step(308, "POST", false).is_err());
+        assert!(plan_redirect_step(301, "PUT", false).is_err());
+        assert_eq!(
+            plan_redirect_step(307, "POST", true).unwrap(),
+            ("POST".to_string(), false)
+        );
+        assert!(!plan_redirect_step(302, "PUT", false).is_ok());
+        assert_eq!(
+            plan_redirect_step(302, "GET", false).unwrap(),
+            ("GET".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn n87_chain_deadline_remaining_and_reusable_body_clone() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_millis(200);
+        let rem = remaining_chain_timeout(deadline, now).unwrap();
+        assert!(rem <= Duration::from_millis(200) && rem > Duration::from_millis(0));
+        assert!(remaining_chain_timeout(deadline, deadline).is_none());
+        assert!(remaining_chain_timeout(deadline, deadline + Duration::from_millis(10)).is_none());
+        assert!(reusable_body(Vec::new()).is_none());
+        let b = reusable_body(vec![1, 2, 3]).unwrap();
+        assert_eq!(b.as_bytes(), Some(&[1u8, 2, 3][..]));
+        let mut r = reqwest::Request::new(
+            reqwest::Method::POST,
+            reqwest::Url::parse("https://example.com/").unwrap(),
+        );
+        *r.body_mut() = Some(b);
+        let r2 = r
+            .try_clone()
+            .expect("Reusable Body 的 Request::try_clone 必须可克隆");
+        assert_eq!(r2.body().and_then(|x| x.as_bytes()), Some(&[1u8, 2, 3][..]));
+    }
 
     fn b64(s: &str) -> String {
         base64::engine::general_purpose::STANDARD.encode(s.as_bytes())
@@ -721,5 +880,92 @@ mod tests {
             serde_json::Value::Array(vec![serde_json::Value::from(0u8); MAX_SYNC_BODY_BYTES + 1]);
         let err = parse_fetch_payload(&InvokeBody::Json(v), &h).unwrap_err();
         assert_eq!(err, "请求体超过 64MB 上限");
+    }
+}
+
+/// 重定向方法改写为 GET/HEAD（drop_body）时，同源跳转也要剥离原请求实体头（DEV-10），
+/// 避免把 POST/PROPFIND 的 Content-Type / Content-Length / Transfer-Encoding 残留到无体 GET 请求上。
+/// 鉴权类头不在此处理（仍由跨源 strip_unsafe_cross_origin_headers 按 origin 规则处理）。
+fn strip_entity_headers_on_body_drop(headers: &mut reqwest::header::HeaderMap) {
+    headers.remove(reqwest::header::CONTENT_TYPE);
+    headers.remove(reqwest::header::CONTENT_LENGTH);
+    headers.remove(reqwest::header::TRANSFER_ENCODING);
+}
+
+#[cfg(test)]
+mod n97_http_tests {
+    use super::*;
+
+    #[test]
+    fn n97_body_drop_strips_entity_headers_but_keeps_same_origin_auth() {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/xml"),
+        );
+        h.insert(
+            reqwest::header::CONTENT_LENGTH,
+            reqwest::header::HeaderValue::from_static("123"),
+        );
+        h.insert("depth", reqwest::header::HeaderValue::from_static("1"));
+        h.insert(
+            reqwest::header::AUTHORIZATION,
+            reqwest::header::HeaderValue::from_static("Basic abc"),
+        );
+        strip_entity_headers_on_body_drop(&mut h);
+        assert!(h.get(reqwest::header::CONTENT_TYPE).is_none());
+        assert!(h.get(reqwest::header::CONTENT_LENGTH).is_none());
+        // 同源非实体业务头与鉴权头不由本函数剥离
+        assert!(h.get("depth").is_some());
+        assert!(h.get(reqwest::header::AUTHORIZATION).is_some());
+    }
+}
+
+#[cfg(test)]
+mod n98_http_deadline_tests {
+    use super::*;
+
+    #[test]
+    fn n98_cancellable_deadline_wakes_immediately_on_cancel() {
+        let flag = Arc::new(CancelFlag::default());
+        let f2 = flag.clone();
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            f2.cancel();
+        });
+        let t0 = Instant::now();
+        let err = tauri::async_runtime::block_on(run_cancellable_deadline(
+            &flag,
+            std::future::pending::<Result<Vec<u8>, String>>(),
+            Duration::from_secs(10),
+            "n98-timeout",
+        ))
+        .unwrap_err();
+        assert_eq!(err, FETCH_CANCELED_ERR);
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "取消应立即唤醒而不是等满 10s 预算，实际 {:?}",
+            t0.elapsed()
+        );
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn n98_cancellable_deadline_times_out_pending_future() {
+        let flag = Arc::new(CancelFlag::default());
+        let t0 = Instant::now();
+        let err = tauri::async_runtime::block_on(run_cancellable_deadline(
+            &flag,
+            std::future::pending::<Result<Vec<u8>, String>>(),
+            Duration::from_millis(40),
+            "n98-timeout-budget-exceeded",
+        ))
+        .unwrap_err();
+        assert!(err.contains("n98-timeout-budget-exceeded"), "{err}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "超时应在预算附近返回，实际 {:?}",
+            t0.elapsed()
+        );
     }
 }

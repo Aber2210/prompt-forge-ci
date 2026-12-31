@@ -387,6 +387,7 @@ export function isBlockedSourceHost(hostname: string): boolean {
   if (m) {
     const a = Number(m[1])
     const b = Number(m[2])
+    const c = Number(m[3])
     if (a === 127) return true // 环回 127/8
     if (a === 10) return true // 私网 10/8
     if (a === 172 && b >= 16 && b <= 31) return true // 私网 172.16/12
@@ -394,17 +395,21 @@ export function isBlockedSourceHost(hostname: string): boolean {
     if (a === 169 && b === 254) return true // 链路本地 169.254/16（云元数据）
     if (a === 100 && (b & 0xc0) === 64) return true // 共享地址空间 100.64/10（阿里云元数据）
     if (a === 198 && (b === 18 || b === 19)) return true // 基准测试 198.18/15
-    if (a === 192 && b === 0) return true // IETF 协议分配 192.0.0.0/24
+    if (a === 192 && b === 0 && c === 0) return true // IETF 协议分配 192.0.0.0/24（精确第三字节，M-095）
     if (a === 0) return true // 未指定 0/8
     if (a >= 224) return true // 组播 224/4 + 广播 255/8
     return false
   }
-  // IPv6 唯一本地 fc00::/7
-  if (/^f[cd]/i.test(h)) return true
-  // IPv6 链路本地 fe80::/10
-  if (/^fe[89ab]/i.test(h)) return true
-  // IPv6 组播 ff00::/8
-  if (/^ff/i.test(h)) return true
+  // IPv6 字面量（含冒号）才按首段数值位掩码判定；公网域名（ffxiv/fd/fe80-test 等）绝不进此分支（M-096）
+  if (h.includes(':')) {
+    const firstSeg = h.split(':')[0]
+    const seg0 = firstSeg ? parseInt(firstSeg, 16) : 0
+    if (Number.isFinite(seg0) && seg0 >= 0 && seg0 <= 0xffff) {
+      if ((seg0 & 0xfe00) === 0xfc00) return true // fc00::/7 唯一本地
+      if ((seg0 & 0xffc0) === 0xfe80) return true // fe80::/10 链路本地
+      if ((seg0 & 0xff00) === 0xff00) return true // ff00::/8 组播
+    }
+  }
   return false
 }
 

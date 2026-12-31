@@ -1,3 +1,18 @@
+import {
+  IDEMPOTENCY_CONFLICT_BODY,
+  corsHeaders as sharedCorsHeaders,
+  originAllowed as sharedOriginAllowed,
+  pruneBridgeAssetDirSync,
+  readBridgeStateSync,
+  readJsonBody,
+  resolveBridgeStateFile,
+  sendJsonBody,
+  sha256Hex,
+  stableJson,
+  tokenEqual as sharedTokenEqual,
+  writeBridgeAssetSync,
+  writeBridgeStateSync,
+} from '../shared.mjs'
 /**
  * PromptForge ⇄ ComfyUI 本地桥接。
  *
@@ -9,6 +24,7 @@
 
 import http from 'node:http'
 import fs from 'node:fs/promises'
+import fsSync from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import crypto from 'node:crypto'
@@ -41,27 +57,52 @@ export function defaultConfig(overrides = {}) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 function readJson(req, limit = MAX_BODY) {
-  return new Promise((resolve, reject) => {
-    let size = 0
-    const chunks = []
-    req.on('data', (c) => {
-      size += c.length
-      if (size > limit) {
-        reject(new Error(`请求体超过 ${Math.round(limit / 1024 / 1024)}MB`))
-        req.destroy()
-        return
+  return readJsonBody(req, limit)
+}
+
+/** 流式读取响应 Buffer 并严格按 limit 截停：content-length 预检 + 边读边累计，超限立即 cancel reader（M-015）。 */
+async function readBufferLimited(res, limit) {
+  const declared = Number(res.headers?.get?.('content-length') || 0)
+  if (Number.isFinite(declared) && declared > limit) {
+    try {
+      await res.body?.cancel?.()
+    } catch {
+      /* ignore */
+    }
+    return null
+  }
+  if (!res.body) {
+    const buf = Buffer.from(await res.arrayBuffer())
+    return buf.length > limit ? null : buf
+  }
+  const reader = res.body.getReader()
+  const chunks = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      const b = Buffer.from(value)
+      total += b.length
+      if (total > limit) {
+        try {
+          await reader.cancel()
+        } catch {
+          /* ignore */
+        }
+        return null
       }
-      chunks.push(c)
-    })
-    req.on('end', () => {
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
-      } catch {
-        reject(new Error('请求体不是合法 JSON'))
-      }
-    })
-    req.on('error', reject)
-  })
+      chunks.push(b)
+    }
+  } catch (e) {
+    try {
+      await reader.cancel()
+    } catch {
+      /* ignore */
+    }
+    throw e
+  }
+  return Buffer.concat(chunks, total)
 }
 
 function validateRequest(body) {
@@ -79,8 +120,11 @@ export function createBridgeServer(overrides = {}) {
   if (!config.token) config.token = crypto.randomBytes(24).toString('base64url')
   const jobs = new Map()
   const byKey = new Map()
-  /** 幂等键同步占位：key -> 等待同一任务创建结果的唤醒函数列表 */
+  /** 幂等键同步占位：key -> { fp, wakes }（同 key 异请求指纹在创建中也立即 409） */
   const keyWaiters = new Map()
+  /** 本地持久化状态文件路径（listen 后按实际端口解析；null = 不持久化） */
+  let stateFile = null
+  let closed = false
   /** 已完成任务持有的结果 buffer 总字节数 */
   let retainedBytes = 0
   /** 已占位但尚未落成 job 的请求；用于同步预留并发槽位，避免 await 间隙超卖 */
@@ -91,48 +135,10 @@ export function createBridgeServer(overrides = {}) {
   const baseUrl = () => config.publicBase || `http://${config.host}:${server.address().port}`
 
   /** 常量时间比较令牌（先做定长哈希再 timingSafeEqual，避免长度侧信道与早退） */
-  const tokenEqual = (got) => {
-    const a = crypto
-      .createHash('sha256')
-      .update(String(got || ''))
-      .digest()
-    const b = crypto.createHash('sha256').update(`Bearer ${config.token}`).digest()
-    return crypto.timingSafeEqual(a, b)
-  }
-
-  /** 只允许本机/Tauri 源；无 Origin（curl、Node、同源导航）视为非浏览器调用 */
-  const originAllowed = (origin) => {
-    if (!origin) return true
-    try {
-      const u = new URL(origin)
-      if (u.protocol === 'tauri:') return true
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
-      return (
-        u.hostname === 'localhost' ||
-        u.hostname === '127.0.0.1' ||
-        u.hostname === '[::1]' ||
-        u.hostname === '::1' ||
-        u.hostname === 'tauri.localhost'
-      )
-    } catch {
-      return false
-    }
-  }
-
-  const corsHeaders = (origin) =>
-    origin && originAllowed(origin) ? { 'access-control-allow-origin': origin, vary: 'Origin' } : {}
-
-  const json = (res, status, body, extra = {}) => {
-    const text = JSON.stringify(body)
-    res.writeHead(status, {
-      'content-type': 'application/json; charset=utf-8',
-      'content-length': Buffer.byteLength(text),
-      'cache-control': 'no-store',
-      ...corsHeaders(res.pfOrigin),
-      ...extra,
-    })
-    res.end(text)
-  }
+  const tokenEqual = (got) => sharedTokenEqual(got, config.token)
+  const originAllowed = (origin) => sharedOriginAllowed(origin)
+  const corsHeaders = (origin) => sharedCorsHeaders(origin)
+  const json = sendJsonBody
 
   const jobResponse = (job) => {
     if (job.status === 'done') {
@@ -183,6 +189,108 @@ export function createBridgeServer(overrides = {}) {
     }
   }
 
+  function assetDirForState() {
+    return stateFile ? `${stateFile}.assets` : null
+  }
+
+  function persistState() {
+    if (!stateFile || closed) return
+    try {
+      const now = Date.now()
+      const rows = []
+      const keepBins = new Set()
+      const assetsDir = assetDirForState()
+      const sorted = [...jobs.values()]
+        .sort((a, b) => (b.finishedAt || b.createdAt) - (a.finishedAt || a.createdAt))
+        .slice(0, 500)
+      for (const j of sorted) {
+        if (j.status !== 'pending' && now - (j.finishedAt || j.createdAt) > JOB_TTL_MS) continue
+        rows.push({
+          id: j.id,
+          key: j.key,
+          fp: j.fp || '',
+          status: j.status,
+          promptId: j.promptId,
+          pollMs: j.pollMs,
+          assetMode: j.assetMode,
+          mime: j.mime || '',
+          createdAt: j.createdAt,
+          finishedAt: j.finishedAt || 0,
+          error: j.error || '',
+        })
+        if (j.status === 'done' && j.buffer && assetsDir) {
+          const binName = `${j.id}.bin`
+          if (writeBridgeAssetSync(assetsDir, binName, j.buffer)) keepBins.add(binName)
+        }
+      }
+      if (assetsDir) pruneBridgeAssetDirSync(assetsDir, keepBins)
+      writeBridgeStateSync(stateFile, { version: 1, kind: 'comfyui', savedAt: now, jobs: rows })
+    } catch {
+      /* 持久化失败不阻断桥接业务 */
+    }
+  }
+
+  function loadStateAfterListen(actualPort) {
+    stateFile = resolveBridgeStateFile('comfyui', actualPort, config)
+    if (!stateFile) return
+    try {
+      const saved = readBridgeStateSync(stateFile)
+      const assetsDir = assetDirForState()
+      const now = Date.now()
+      if (saved && saved.kind === 'comfyui' && Array.isArray(saved.jobs)) {
+        let budget = config.maxBufferBytes
+        for (const row of saved.jobs) {
+          if (!row || typeof row !== 'object' || typeof row.id !== 'string' || typeof row.promptId !== 'string')
+            continue
+          if (jobs.has(row.id)) continue
+          const createdAt = Number(row.createdAt) || now
+          const finishedAt = Number(row.finishedAt) || 0
+          const baseJob = {
+            id: row.id,
+            key: String(row.key || ''),
+            fp: String(row.fp || ''),
+            promptId: row.promptId,
+            pollMs: Number(row.pollMs) || config.pollMs,
+            assetMode: row.assetMode === 'base64' ? 'base64' : 'url',
+            buffer: null,
+            mime: String(row.mime || ''),
+            createdAt,
+          }
+          if (row.status === 'done') {
+            if (now - (finishedAt || createdAt) > JOB_TTL_MS || !assetsDir) continue
+            try {
+              const bin = fsSync.readFileSync(path.join(assetsDir, `${row.id}.bin`))
+              if (bin.length > budget) continue
+              budget -= bin.length
+              retainedBytes += bin.length
+              jobs.set(row.id, { ...baseJob, status: 'done', buffer: bin, finishedAt: finishedAt || now })
+              if (baseJob.key) byKey.set(baseJob.key, row.id)
+            } catch {
+              /* 资产文件缺失则跳过 */
+            }
+          } else if (row.status === 'failed') {
+            if (now - (finishedAt || createdAt) > JOB_TTL_MS) continue
+            jobs.set(row.id, {
+              ...baseJob,
+              status: 'failed',
+              error: String(row.error || '生成失败'),
+              finishedAt: finishedAt || now,
+            })
+            if (baseJob.key) byKey.set(baseJob.key, row.id)
+          } else if (row.status === 'pending' && now - createdAt <= config.jobTimeoutMs) {
+            jobs.set(row.id, { ...baseJob, status: 'pending' })
+            if (baseJob.key) byKey.set(baseJob.key, row.id)
+            // 恢复后台轮询：继续按原 promptId 查 ComfyUI /history，不重新 POST /prompt
+            void pollJob(jobs.get(row.id))
+          }
+        }
+      }
+      persistState()
+    } catch {
+      /* 坏状态文件不影响启动 */
+    }
+  }
+
   async function pollJob(job) {
     const deadline = Date.now() + config.jobTimeoutMs
     const ac = new AbortController()
@@ -211,9 +319,9 @@ export function createBridgeServer(overrides = {}) {
             signal: AbortSignal.any([AbortSignal.timeout(60_000), ac.signal]),
           })
           if (!fileRes.ok) throw new Error(`下载生成结果失败 ${fileRes.status}`)
-          const buf = Buffer.from(await fileRes.arrayBuffer())
-          if (buf.length > config.maxBufferBytes) {
-            throw new Error(`生成结果超过 ${Math.round(config.maxBufferBytes / 1024 / 1024)}MB 上限`)
+          const buf = await readBufferLimited(fileRes, config.maxBufferBytes)
+          if (!buf) {
+            throw new Error(`生成结果超过 ${(config.maxBufferBytes / 1024 / 1024).toFixed(1)}MB 上限`)
           }
           job.buffer = buf
           retainedBytes += buf.length
@@ -232,6 +340,7 @@ export function createBridgeServer(overrides = {}) {
       job.finishedAt = Date.now()
     } finally {
       pollers.delete(ac)
+      persistState()
     }
   }
 
@@ -287,14 +396,14 @@ export function createBridgeServer(overrides = {}) {
         const declared = Number(req.headers['content-length'] || 0)
         if (declared > MAX_BODY) {
           json(res, 413, { ok: false, error: `请求体超过 ${Math.round(MAX_BODY / 1024 / 1024)}MB` })
-          req.destroy()
+          req.resume()
           return
         }
         let body
         try {
           body = await readJson(req)
         } catch (e) {
-          json(res, 400, { ok: false, error: e.message })
+          json(res, e?.code === 'too_large' ? 413 : 400, { ok: false, error: e.message })
           return
         }
         const invalid = validateRequest(body)
@@ -303,11 +412,31 @@ export function createBridgeServer(overrides = {}) {
           return
         }
 
-        const key = String(req.headers['idempotency-key'] || body.requestId || crypto.randomUUID())
-        // 同 key 创建中请求：等待首个请求产出任务（或失败）后复用结果，避免重复向 ComfyUI 提交
-        const waiters = keyWaiters.get(key)
-        if (waiters) {
-          await new Promise((resolve) => waiters.push(resolve))
+        const rawKey = req.headers['idempotency-key'] || body.requestId
+        const key = typeof rawKey === 'string' && rawKey.trim() ? rawKey.trim().slice(0, 200) : crypto.randomUUID()
+        // DEV-11：指纹绑定上游生成参数与关键帧内容，排除 requestId 派生的 __SEED__，同 key 异内容一律 409
+        const kf = body.kind === 'clip' ? findKeyframeAsset(body) : null
+        const baseTokens = tokensForRequest(body, {
+          checkpoint: config.checkpoint,
+          videoCheckpoint: config.videoCheckpoint,
+        })
+        const { __SEED__: _ignoredSeed, ...fpTokens } = baseTokens
+        const fp = sha256Hex(
+          stableJson({
+            kind: body.kind,
+            tokens: fpTokens,
+            kfSha: kf ? sha256Hex(String(kf.base64 || '')) : '',
+          }),
+        )
+        const conflictBody = IDEMPOTENCY_CONFLICT_BODY
+        // 同 key 创建中请求：同指纹才等待复用；异指纹在占位窗口内也直接 409
+        const wEntry = keyWaiters.get(key)
+        if (wEntry) {
+          if (wEntry.fp !== fp) {
+            json(res, 409, conflictBody)
+            return
+          }
+          await new Promise((resolve) => wEntry.wakes.push(resolve))
           const jid = byKey.get(key)
           const job = jid ? jobs.get(jid) : null
           if (job) {
@@ -320,12 +449,16 @@ export function createBridgeServer(overrides = {}) {
         const existingId = byKey.get(key)
         const existingJob = existingId ? jobs.get(existingId) : null
         if (existingJob) {
+          if (existingJob.fp !== fp) {
+            json(res, 409, conflictBody)
+            return
+          }
           json(res, 200, jobResponse(existingJob))
           return
         }
         if (existingId) byKey.delete(key)
         // 同步占位必须在任何 await 之前：否则读模板/上传关键帧窗口内同 key 请求会穿透
-        keyWaiters.set(key, [])
+        keyWaiters.set(key, { fp, wakes: [] })
         reservedKey = key
 
         // 并发上限：每个 job 会持有一份完整结果 buffer，且保留 2 小时。
@@ -351,12 +484,8 @@ export function createBridgeServer(overrides = {}) {
           return
         }
 
-        const tokens = tokensForRequest(body, {
-          checkpoint: config.checkpoint,
-          videoCheckpoint: config.videoCheckpoint,
-        })
+        const tokens = { ...baseTokens }
         if (body.kind === 'clip') {
-          const kf = findKeyframeAsset(body)
           if (kf) {
             try {
               tokens.__IMAGE__ = await uploadKeyframe(kf)
@@ -398,6 +527,7 @@ export function createBridgeServer(overrides = {}) {
         const job = {
           id: `job_${crypto.randomUUID().slice(0, 8)}`,
           key,
+          fp,
           status: 'pending',
           promptId,
           pollMs: config.pollMs,
@@ -409,6 +539,7 @@ export function createBridgeServer(overrides = {}) {
         jobs.set(job.id, job)
         byKey.set(key, job.id)
         void pollJob(job)
+        persistState() // 在响应返回前把 promptId / 幂等映射落盘，强杀重启后可恢复原任务
 
         json(res, 200, jobResponse(job))
         return
@@ -453,10 +584,10 @@ export function createBridgeServer(overrides = {}) {
         reservedHere = false
       }
       if (reservedKey) {
-        const ws = keyWaiters.get(reservedKey) || []
+        const entry = keyWaiters.get(reservedKey)
         keyWaiters.delete(reservedKey)
         reservedKey = null
-        for (const wake of ws) wake()
+        for (const wake of entry?.wakes || []) wake()
       }
     }
   })
@@ -471,6 +602,7 @@ export function createBridgeServer(overrides = {}) {
           byKey.delete(job.key)
         }
       }
+      persistState()
     },
     10 * 60 * 1000,
   )
@@ -484,9 +616,12 @@ export function createBridgeServer(overrides = {}) {
         server.once('error', reject)
         server.listen(port, config.host, resolve)
       })
+      loadStateAfterListen(server.address().port)
       return server.address().port
     },
     async close() {
+      persistState()
+      closed = true
       clearInterval(cleanup)
       for (const ac of pollers) ac.abort()
       pollers.clear()

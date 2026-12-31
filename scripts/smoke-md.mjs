@@ -7,9 +7,9 @@
  *
  * 用法：npm run smoke:md
  */
-import { launchBrowser, sleep, startVite, waitForSeed } from './_launch.mjs'
+import { getFreePort, launchBrowser, sleep, startVite, waitForSeed } from './_launch.mjs'
 
-const PORT = 5201
+const PORT = await getFreePort()
 const APP = `http://127.0.0.1:${PORT}/`
 
 let failed = 0
@@ -24,7 +24,7 @@ function check(name, ok, detail = '') {
 const vite = await startVite({ port: PORT })
 
 const b = await launchBrowser({
-  debugPort: 9377,
+  debugPort: await getFreePort(),
   profile: 'pfmd',
   windowSize: '1280,900',
   tries: 30,
@@ -45,13 +45,14 @@ const { ev, errors } = b
 
 await b.send('Runtime.enable')
 await b.send('Page.enable')
+// 预置已看新手引导，避免引导 Modal 打开时按 PM-03 屏蔽背景 Ctrl+N 快捷键（N94）
+await b.send('Page.addScriptToEvaluateOnNewDocument', {
+  source: `try { localStorage.setItem('pf:onboarded', '1') } catch {}`,
+})
 await b.send('Page.navigate', { url: APP })
 
 // 等 seed 完成（冷启动可能超固定 sleep）
-await waitForSeed(
-  ev,
-  `(async () => { const { db } = await import('/src/lib/db.ts'); return await db.prompts.count(); })()`,
-)
+await waitForSeed(ev, `const { db } = await import('/src/lib/db.ts'); return await db.prompts.count();`)
 
 console.log('\nMarkdown 渲染 XSS 验证\n')
 

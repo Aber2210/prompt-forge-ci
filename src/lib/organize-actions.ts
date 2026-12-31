@@ -145,7 +145,7 @@ export async function deleteGroup(id: string) {
   commit(moved)
   // 撤销：还原分组 + 还原条目 groupId + 清墓碑
   pushUndoToast(beforePrompts, `已删除 ${removed.length} 个分组`, {
-    tombstoneIds: removed,
+    tombstoneRefs: removed.map((id) => ({ id, kind: 'group' as const })),
     groups: removedGroups,
   })
 }
@@ -217,7 +217,10 @@ export async function deleteTag(name: string) {
   })
   commit(updated)
   // 撤销：还原条目 tags + 还原 Tag 行 + 清墓碑
-  pushUndoToast([], `已删除标签「${name}」`, { tombstoneIds: tombIds, tagMutated: prompts })
+  pushUndoToast([], `已删除标签「${name}」`, {
+    tombstoneRefs: tombIds.map((id) => ({ id, kind: 'tag' as const })),
+    tagMutated: prompts,
+  })
 }
 
 /* ---------------- 源 ---------------- */
@@ -310,6 +313,7 @@ export async function addSource(
     groupId: init.groupId ?? null,
     itemCount: 0,
     headers: storedHeaders,
+    headersOrigin: storedHeaders ? (sourceHeadersOrigin(init.url) ?? undefined) : undefined,
     description: init.description,
     createdAt: Date.now(),
     updatedAt: Date.now(),
@@ -326,11 +330,26 @@ export async function updateSource(
   const s = await db.sources.get(id)
   if (!s) return
   if (!deps.useVault) {
-    const { clearHeaders: _clearHeaders, ...next } = patch
-    if (next.headers !== undefined) {
-      next.headers = next.headers ? await sealForStorage(next.headers) : undefined
+    const { clearHeaders, headers: inputHeaders, ...rest } = patch
+    const nextUrl = rest.url ?? s.url
+    const oldOrigin = sourceHeadersOrigin(s.url)
+    const newOrigin = sourceHeadersOrigin(nextUrl)
+    const next: Partial<Source> = { ...rest, updatedAt: Date.now() }
+    if (clearHeaders === true || (oldOrigin !== newOrigin && inputHeaders === undefined)) {
+      // 显式清除或 URL 来源变化（凭据不随来源换主机，与 vault planVaultSecretSave 语义一致）
+      next.headers = undefined
+      next.headersOrigin = undefined
+    } else if (inputHeaders !== undefined) {
+      if (inputHeaders) {
+        const err = validateVaultHeadersInput(inputHeaders)
+        if (err) throw new Error(err)
+      }
+      next.headers = inputHeaders ? await sealForStorage(inputHeaders) : undefined
+      next.headersOrigin = inputHeaders ? (newOrigin ?? undefined) : undefined
+    } else if (s.headers && newOrigin) {
+      next.headersOrigin = s.headersOrigin ?? newOrigin
     }
-    await db.sources.put({ ...s, ...next, updatedAt: Date.now() })
+    await db.sources.update(id, next)
     return
   }
 
@@ -371,7 +390,6 @@ export async function deleteSource(
   removePrompts = false,
   deps: SourceVaultDeps = defaultSourceVaultDeps,
 ): Promise<void> {
-  const now = Date.now()
   if (deps.useVault) await deps.ops.remove(sourceHeadersRef(id)).catch(() => {})
   if (removePrompts) {
     const ps = await db.prompts.where('sourceId').equals(id).toArray()
@@ -390,12 +408,15 @@ export async function deleteSource(
     commit([], ids)
     return
   }
-  const ps = await db.prompts.where('sourceId').equals(id).toArray()
-  const detached = ps.map((p) => ({ ...p, sourceId: null, updatedAt: now }))
-  await db.prompts.bulkPut(detached)
-  await db.transaction('rw', db.sources, db.tombstones, async () => {
+  // 读行快照与更新/删源/写墓碑在同一事务内完成，避免事务外旧快照整行覆盖并发编辑（M-071）
+  const detached = await db.transaction('rw', db.prompts, db.sources, db.tombstones, async () => {
+    const cur = await db.prompts.where('sourceId').equals(id).toArray()
+    const now = Date.now()
+    const rows = cur.map((p) => ({ ...p, sourceId: null, updatedAt: now }))
+    if (rows.length) await db.prompts.bulkPut(rows)
     await db.sources.delete(id)
     await addTombstones([id], 'source')
+    return rows
   })
   commit(detached)
 }

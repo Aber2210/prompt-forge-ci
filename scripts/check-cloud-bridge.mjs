@@ -514,11 +514,11 @@ async function main() {
     assert.ok(!r.text.includes('Bearer ' + API_KEY), '错误响应不得包含 Authorization')
   })
 
-  await runCheck('上游 401 → 502 鉴权失败提示（不泄漏 key）', async () => {
+  await runCheck('上游 401 → 400 非重试鉴权失败提示（不泄漏 key、不触发前端重试）', async () => {
     const r = await postJson(makeReq({ requestId: 'run_fail401', shot: { prompt: 'FAIL401 x' } }), {
       key: 'run_fail401',
     })
-    assert.equal(r.status, 502)
+    assert.equal(r.status, 400)
     assert.match(r.body.error, /鉴权失败/)
     assert.ok(!r.text.includes(API_KEY))
   })

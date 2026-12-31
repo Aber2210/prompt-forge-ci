@@ -108,7 +108,7 @@ export function VersionHistory({ promptId, current, onRestored }: VersionHistory
               <RotateCcw size={11} /> {t('editor.version.restore')}
             </Button>
           </div>
-          {diffWith === v.id && target && <DiffView a={target.content} b={current.content} />}
+          {diffWith === v.id && target && <DiffView a={versionText(target)} b={versionText(current)} />}
         </div>
       ))}
     </div>

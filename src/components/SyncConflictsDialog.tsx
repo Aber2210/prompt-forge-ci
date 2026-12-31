@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { AlertTriangle } from 'lucide-react'
 
 import { resolveSyncConflict, type ConflictChoice } from '../lib/actions.ts'
@@ -37,7 +37,7 @@ export function SyncConflictsDialog({ open, onClose }: { open: boolean; onClose:
   const toast = useUI((s) => s.toast)
   const setConflictCount = useUI((s) => s.setConflictCount)
 
-  const refresh = async () => {
+  const refresh = useCallback(async () => {
     setLoading(true)
     try {
       const list = await loadConflicts()
@@ -46,20 +46,20 @@ export function SyncConflictsDialog({ open, onClose }: { open: boolean; onClose:
     } finally {
       setLoading(false)
     }
-  }
+  }, [setConflictCount])
 
   useEffect(() => {
     if (open) void refresh()
-    // refresh 每次渲染都是新引用，这里只按 open 触发（无 ESLint 工具依赖该指令）
-  }, [open])
+  }, [open, refresh])
 
   const act = async (cf: SyncConflict, choice: ConflictChoice) => {
     setBusy(cf.id)
     try {
-      await resolveSyncConflict(cf, choice)
+      const result = await resolveSyncConflict(cf, choice)
       await refresh()
-      if (choice === 'takeRemote') toast(t('dialogs.conflicts.takeRemoteDone'))
-      else if (choice === 'keepBoth') toast(t('dialogs.conflicts.keepBothDone'))
+      if (choice === 'takeRemote' && result === 'applied') toast(t('dialogs.conflicts.takeRemoteDone'))
+      else if (choice === 'keepBoth' && result === 'applied') toast(t('dialogs.conflicts.keepBothDone'))
+      else if (choice !== 'keepLocal') toast(t('dialogs.conflicts.notApplied'), 'error')
     } catch (e) {
       toast(t('dialogs.conflicts.processFailed', { msg: (e as Error).message }), 'error')
     } finally {

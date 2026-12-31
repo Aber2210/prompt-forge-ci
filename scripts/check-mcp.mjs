@@ -18,7 +18,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { parseBackup, renderTemplateText } from '../tools/promptforge-mcp/server.mjs'
+import {
+  parseBackup,
+  renderTemplateText,
+  createRpcHandler,
+  DEFAULT_PROTOCOL_VERSION,
+} from '../tools/promptforge-mcp/server.mjs'
 import { createChecker } from './_harness.mjs'
 
 const { check, summary } = createChecker()
@@ -304,6 +309,16 @@ try {
       formatRejected = true
     }
     check('parseBackup 拒绝非 prompt-forge 导出包（如同步包）', formatRejected)
+    // F-43（M-102）：format 存在但不是字符串 prompt-forge（123/null/true/{}）一律拒绝
+    for (const badFormat of [123, null, true, { v: 1 }]) {
+      let rejected = false
+      try {
+        parseBackup({ format: badFormat, prompts: [] })
+      } catch {
+        rejected = true
+      }
+      check(`parseBackup 拒绝非字符串 format（${JSON.stringify(badFormat)}）`, rejected)
+    }
   }
 
   /* ---------- 纯函数：占位符渲染 ---------- */
@@ -656,6 +671,32 @@ try {
   } catch {
     // 清理失败不影响断言结果
   }
+}
+
+// M-103：initialize 协议版本协商（直接调 createRpcHandler 纯同步断言）
+try {
+  const handler = createRpcHandler({})
+  const callInit = (params) => handler({ jsonrpc: '2.0', id: 99, method: 'initialize', params })
+  const bogus = callInit({ protocolVersion: 'bogus-2099-01-01' })
+  check(
+    'initialize 对不支持 protocolVersion 不原样回显，回服务端支持的版本',
+    bogus?.result?.protocolVersion === DEFAULT_PROTOCOL_VERSION,
+    JSON.stringify(bogus?.result ?? bogus?.error),
+  )
+  const supported = callInit({ protocolVersion: '2025-03-26' })
+  check(
+    'initialize 对支持的 protocolVersion 原样协商回显',
+    supported?.result?.protocolVersion === '2025-03-26',
+    JSON.stringify(supported?.result),
+  )
+  const nonStr = callInit({ protocolVersion: 123 })
+  check(
+    'initialize 对非字符串 protocolVersion 返回 -32602',
+    nonStr?.error?.code === -32602,
+    JSON.stringify(nonStr?.error ?? nonStr?.result),
+  )
+} catch (e) {
+  check('M-103 协议版本协商断言执行未抛异常', false, String(e))
 }
 
 summary()

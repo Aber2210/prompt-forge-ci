@@ -1,3 +1,15 @@
+import {
+  bridgeHttpStatusForUpstream,
+  createSharedTaskGroup,
+  corsHeaders as sharedCorsHeaders,
+  originAllowed as sharedOriginAllowed,
+  readBridgeStateSync,
+  readJsonBody,
+  resolveBridgeStateFile,
+  sendJsonBody,
+  tokenEqual as sharedTokenEqual,
+  writeBridgeStateSync,
+} from '../shared.mjs'
 /**
  * PromptForge ⇄ OpenAI 兼容图像云代理桥接（C2 Phase 2 最小垂直闭环）。
  *
@@ -94,36 +106,7 @@ function formatBytes(n) {
 
 /** 读取并解析 JSON 请求体；超过 limit 立即拒绝（不再累积），由上层返回 413 */
 function readJson(req, limit) {
-  return new Promise((resolve, reject) => {
-    let size = 0
-    let settled = false
-    const chunks = []
-    const fail = (err) => {
-      if (settled) return
-      settled = true
-      chunks.length = 0
-      reject(err)
-    }
-    req.on('data', (c) => {
-      if (settled) return
-      size += c.length
-      if (size > limit) {
-        fail(Object.assign(new Error(`请求体超过 ${BODY_LIMIT_LABEL} 上限`), { code: 'too_large' }))
-        return
-      }
-      chunks.push(c)
-    })
-    req.on('end', () => {
-      if (settled) return
-      settled = true
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
-      } catch {
-        reject(Object.assign(new Error('请求体不是合法 JSON'), { code: 'bad_json' }))
-      }
-    })
-    req.on('error', (e) => fail(e))
-  })
+  return readJsonBody(req, limit, BODY_LIMIT_LABEL)
 }
 
 /** 流式读取文本并限制字节数；超限抛 code=too_large */
@@ -168,56 +151,60 @@ export function createCloudBridgeServer(overrides = {}) {
   // 默认必须有口令：空 token 等于把本机代理暴露给任意网页。未配置时生成一次性口令并打印。
   if (!config.token) config.token = crypto.randomBytes(24).toString('base64url')
 
-  /** 幂等结果缓存：key → { body, bytes, storedAt } */
+  /** 幂等结果缓存：key → { body, bytes, storedAt, fp }（fp 绑定请求内容指纹；已完成结果持久化到本地 JSON） */
   const cache = new Map()
   let cacheBytes = 0
-  /** 同幂等键正在进行的上游调用：key → Promise<{ status, body, headers? }> */
-  const inflight = new Map()
-  /** 正在进行的请求控制器：close() 时统一 abort，避免关闭后仍打上游 */
-  const controllers = new Set()
+  let stateFile = null
+  let closed = false
+  /** 同幂等键共享任务组：按订阅者引用计数解耦各客户端断开（M-008/M-009） */
+  const sharedTasks = createSharedTaskGroup()
   let active = 0
 
-  const tokenEqual = (got) => {
-    const a = crypto
-      .createHash('sha256')
-      .update(String(got || ''))
-      .digest()
-    const b = crypto.createHash('sha256').update(`Bearer ${config.token}`).digest()
-    return crypto.timingSafeEqual(a, b)
-  }
+  const tokenEqual = (got) => sharedTokenEqual(got, config.token)
+  const originAllowed = (origin) => sharedOriginAllowed(origin)
+  const corsHeaders = (origin) => sharedCorsHeaders(origin)
+  const json = sendJsonBody
 
-  /** 只允许本机/Tauri 源；无 Origin（curl、Node、同源导航）视为非浏览器调用 */
-  const originAllowed = (origin) => {
-    if (!origin) return true
+  function persistCache() {
+    if (!stateFile || closed) return
     try {
-      const u = new URL(origin)
-      if (u.protocol === 'tauri:') return true
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
-      return (
-        u.hostname === 'localhost' ||
-        u.hostname === '127.0.0.1' ||
-        u.hostname === '[::1]' ||
-        u.hostname === '::1' ||
-        u.hostname === 'tauri.localhost'
-      )
+      const now = Date.now()
+      const entries = []
+      let approxBytes = 64
+      const MAX_CACHE_STATE_BYTES = 6 * 1024 * 1024
+      const sorted = [...cache.entries()]
+        .filter(([, e]) => now - e.storedAt <= config.cacheTtlMs)
+        .sort((a, b) => b[1].storedAt - a[1].storedAt)
+      for (const [key, e] of sorted) {
+        const size = Buffer.byteLength(JSON.stringify(e.body)) + Buffer.byteLength(key) + 120
+        if (approxBytes + size > MAX_CACHE_STATE_BYTES) break
+        approxBytes += size
+        entries.push({ key, body: e.body, storedAt: e.storedAt, fp: e.fp })
+      }
+      writeBridgeStateSync(stateFile, { version: 1, kind: 'cloud-images', savedAt: now, entries }, 7 * 1024 * 1024)
     } catch {
-      return false
+      /* 持久化失败不影响请求 */
     }
   }
 
-  const corsHeaders = (origin) =>
-    origin && originAllowed(origin) ? { 'access-control-allow-origin': origin, vary: 'Origin' } : {}
-
-  const json = (res, status, body, extra = {}) => {
-    const text = JSON.stringify(body)
-    res.writeHead(status, {
-      'content-type': 'application/json; charset=utf-8',
-      'content-length': Buffer.byteLength(text),
-      'cache-control': 'no-store',
-      ...corsHeaders(res.pfOrigin),
-      ...extra,
-    })
-    res.end(text)
+  function loadCacheAfterListen(actualPort) {
+    stateFile = resolveBridgeStateFile('cloud-images', actualPort, config)
+    if (!stateFile) return
+    try {
+      const saved = readBridgeStateSync(stateFile)
+      if (saved && saved.kind === 'cloud-images' && Array.isArray(saved.entries)) {
+        const now = Date.now()
+        for (const row of saved.entries) {
+          if (!row || typeof row.key !== 'string' || typeof row.fp !== 'string' || !row.fp) continue
+          const storedAt = Number(row.storedAt) || 0
+          if (now - storedAt > config.cacheTtlMs || !row.body) continue
+          cacheSet(row.key, row.body, row.fp)
+        }
+      }
+      persistCache()
+    } catch {
+      /* 忽略坏状态文件 */
+    }
   }
 
   function cacheGet(key) {
@@ -231,7 +218,7 @@ export function createCloudBridgeServer(overrides = {}) {
     return entry
   }
 
-  function cacheSet(key, body) {
+  function cacheSet(key, body, fp) {
     const bytes = Buffer.byteLength(JSON.stringify(body))
     if (bytes > config.cacheMaxBytes) return
     const prev = cache.get(key)
@@ -239,7 +226,7 @@ export function createCloudBridgeServer(overrides = {}) {
       cache.delete(key)
       cacheBytes -= prev.bytes
     }
-    cache.set(key, { body, bytes, storedAt: Date.now() })
+    cache.set(key, { body, bytes, storedAt: Date.now(), fp })
     cacheBytes += bytes
     while (cache.size > config.cacheMaxEntries || cacheBytes > config.cacheMaxBytes) {
       const oldestKey = cache.keys().next().value
@@ -297,7 +284,11 @@ export function createCloudBridgeServer(overrides = {}) {
     if (!upstreamRes.ok) {
       const text = await safeReadErrorText(upstreamRes, MAX_UPSTREAM_ERROR_BYTES)
       if (clientSignal?.aborted) return abortedResult
-      return fail(502, mapUpstreamError(upstreamRes.status, text, config.apiKey))
+      // 非重试型上游 4xx 映射为非重试 400（与 cloud-video/shared 同口径），不再统一 502 触发前端重试（M-006）
+      return fail(
+        bridgeHttpStatusForUpstream(upstreamRes.status),
+        mapUpstreamError(upstreamRes.status, text, config.apiKey),
+      )
     }
 
     let text
@@ -457,49 +448,67 @@ export function createCloudBridgeServer(overrides = {}) {
 
         const rawKey = req.headers['idempotency-key'] ?? body.requestId
         const key = typeof rawKey === 'string' && rawKey.trim() ? rawKey.trim().slice(0, 200) : crypto.randomUUID()
+        // 幂等键绑定上游请求内容指纹（prompt/size/model）：同键不同内容返回 409，绝不串用旧图（M-007）
+        const fp = crypto
+          .createHash('sha256')
+          .update(JSON.stringify(buildUpstreamPayload(body, { model: config.model })))
+          .digest('hex')
+        const conflictBody = { ok: false, error: '相同幂等键对应了不同的请求内容，请更换 idempotency-key' }
 
         const cached = cacheGet(key)
         if (cached) {
+          if (cached.fp !== fp) {
+            json(res, 409, conflictBody)
+            return
+          }
           json(res, 200, cached.body, { 'x-idempotent-replay': '1' })
           return
         }
 
-        let task = inflight.get(key)
-        if (!task) {
-          const clientAbort = new AbortController()
-          controllers.add(clientAbort)
-          res.on('close', () => {
-            if (!res.writableEnded) clientAbort.abort()
-          })
-          task = (async () => {
-            // 并发上限：同步检查并占位，避免多个请求同时看到空闲槽位
-            if (active >= config.maxConcurrent) {
-              return {
-                status: 429,
-                body: { ok: false, error: `并发请求已满（${config.maxConcurrent}），请稍后重试` },
-                headers: { 'retry-after': '2' },
-              }
-            }
-            active++
-            try {
-              return await generateUpstream(body, clientAbort.signal)
-            } finally {
-              active--
-              controllers.delete(clientAbort)
-            }
-          })()
-          inflight.set(key, task)
-          // 失败不缓存；成功由下方 cacheSet 写入。仅清理 inflight 占位。
-          task
-            .finally(() => {
-              if (inflight.get(key) === task) inflight.delete(key)
-            })
-            .catch(() => {})
+        const existingShared = sharedTasks.peek(key)
+        if (existingShared && existingShared.meta !== fp) {
+          json(res, 409, conflictBody)
+          return
+        }
+        // 在创建任务/控制器前快速检查容量：429 早退不登记任何控制器或监听器，零泄漏（M-008）；
+        // 已在等待同 key 任务的请求复用既有任务不占新并发槽。
+        if (!existingShared && active >= config.maxConcurrent) {
+          json(
+            res,
+            429,
+            { ok: false, error: `并发请求已满（${config.maxConcurrent}），请稍后重试` },
+            { 'retry-after': '2' },
+          )
+          return
         }
 
-        const result = await task
+        const runTask = async (taskSignal) => {
+          if (active >= config.maxConcurrent) {
+            return {
+              status: 429,
+              body: { ok: false, error: `并发请求已满（${config.maxConcurrent}），请稍后重试` },
+              headers: { 'retry-after': '2' },
+            }
+          }
+          active++
+          try {
+            return await generateUpstream(body, taskSignal)
+          } finally {
+            active--
+          }
+        }
+
+        const result = await sharedTasks.run(key, res, runTask, fp)
         if (res.writableEnded || res.destroyed) return
-        if (result.status === 200) cacheSet(key, result.body)
+        if (result.status === 200) {
+          cacheSet(key, result.body, fp)
+          persistCache() // 同步落盘后再返回响应：进程被强杀后同 key 仍命中幂等缓存
+        }
+        if (result.status === 499) {
+          // 仍打开的响应 socket 绝不裸 499 return 悬挂：返回可重试 503 JSON 并 end
+          json(res, 503, { ok: false, error: '生成任务已被中止，请稍后重试' }, { 'retry-after': '1' })
+          return
+        }
         json(res, result.status, result.body, result.headers || {})
         return
       }
@@ -526,12 +535,15 @@ export function createCloudBridgeServer(overrides = {}) {
 
   const cleanup = setInterval(() => {
     const now = Date.now()
+    let removed = false
     for (const [key, entry] of cache) {
       if (now - entry.storedAt > config.cacheTtlMs) {
         cache.delete(key)
         cacheBytes -= entry.bytes
+        removed = true
       }
     }
+    if (removed) persistCache()
   }, 60_000)
   cleanup.unref?.()
 
@@ -543,12 +555,14 @@ export function createCloudBridgeServer(overrides = {}) {
         server.once('error', reject)
         server.listen(port, config.host, resolve)
       })
+      loadCacheAfterListen(server.address().port)
       return server.address().port
     },
     async close() {
+      persistCache()
+      closed = true
       clearInterval(cleanup)
-      for (const ac of controllers) ac.abort()
-      controllers.clear()
+      sharedTasks.abortAll()
       await new Promise((resolve) => server.close(resolve))
     },
   }

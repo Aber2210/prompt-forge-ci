@@ -54,6 +54,8 @@ export function useImportParse({ open, onParsed }: Options) {
   const { t } = useI18n()
   const [mode, setMode] = useState<ImportMode>('url')
   const [url, setUrl] = useState('')
+  // 当前非空预览/解析结果对应的已抓取 URL：手改 URL 后旧预览立即失效并清空，防 A 条目存到 B 源下（F-34）
+  const [fetchedUrl, setFetchedUrl] = useState<string | null>(null)
   const [format, setFormat] = useState<SourceFormat>('auto')
   // 代理偏好统一走 Dexie settings（与设置面板/自动同步同源）。
   // 原来读 localStorage['pf:proxy']，两边互不相认，表现为「设置时好时坏」
@@ -68,6 +70,7 @@ export function useImportParse({ open, onParsed }: Options) {
 
   const [loading, setLoading] = useState(false)
   const [raws, setRaws] = useState<RawPrompt[]>([])
+  const [parseErrors, setParseErrors] = useState<{ syntax: number; invalidItem: number } | null>(null)
   const [mapping, setMapping] = useState<FieldMapping>([])
   const [detectedFmt, setDetectedFmt] = useState<SourceFormat>('auto')
   const [sourceName, setSourceName] = useState('')
@@ -80,6 +83,8 @@ export function useImportParse({ open, onParsed }: Options) {
   const [decryptError, setDecryptError] = useState('')
   // 异步解密代次：重置/切换来源后让在途解密结果失效，避免把旧包写进新流程
   const decryptSeq = useRef(0)
+  // 抓取/解析代次：切模式、换 URL 重抓或重置时让旧的在途响应失效，避免迟到结果写回新预览
+  const fetchSeq = useRef(0)
 
   const changeProxy = (v: ProxyMode) => {
     setProxy(v)
@@ -98,6 +103,7 @@ export function useImportParse({ open, onParsed }: Options) {
   const beginEncrypted = (text: string, name: string) => {
     setRaws([])
     setMapping([])
+    setParseErrors(null)
     setBundle(null)
     setEncrypted({ text, name })
   }
@@ -109,13 +115,37 @@ export function useImportParse({ open, onParsed }: Options) {
     setRawText('')
     setUrl('')
     setSourceName('')
-    setBundle(null)
+    setFetchedUrl(null)
+    fetchSeq.current++
+    clearPreviewData()
+  }
+
+  // 清空预览数据（raws/mapping/bundle/解析告警）：切模式或新抓取失败时必须清旧预览，防止以 URL B 导入来源 A 条目（F-34）
+  const clearPreviewData = () => {
+    setRaws([])
     setMapping([])
+    setBundle(null)
+    setParseErrors(null)
   }
 
   const changeMode = (m: ImportMode) => {
     clearEncryptedState()
+    fetchSeq.current++
+    clearPreviewData()
+    setFetchedUrl(null)
     setMode(m)
+  }
+
+  /** 替换裸 URL setter：手动改 URL 偏离已抓取来源时清空旧预览、终止在途迟到写回（F-34） */
+  const changeUrl = (next: string) => {
+    setUrl(next)
+    if (next !== fetchedUrl) {
+      setFetchedUrl(null)
+      fetchSeq.current++
+      clearPreviewData()
+      clearEncryptedState()
+      setLoading(false)
+    }
   }
 
   const changeRawText = (v: string) => {
@@ -124,24 +154,36 @@ export function useImportParse({ open, onParsed }: Options) {
     if (encrypted) clearEncryptedState()
   }
 
-  const loadText = async (text: string, name: string) => {
+  const loadText = async (text: string, name: string, seq?: number): Promise<number> => {
     const fmt = format === 'auto' ? detectFormat(text) : format
     setDetectedFmt(fmt)
-    const { prompts: parsed, mapping: fmap } = await parsePromptsDetailed(text, format, name)
+    const { prompts: parsed, mapping: fmap, parseErrors: perr } = await parsePromptsDetailed(text, format, name)
+    if (seq !== undefined && seq !== fetchSeq.current) return 0
     if (!parsed.length) throw new Error('没有解析到任何条目，请检查内容格式')
     setRaws(parsed)
     setMapping(fmap)
+    setParseErrors(perr ?? null)
+    setBundle(null)
     if (!sourceName) setSourceName(name.replace(/\.\w+$/, ''))
+    // JSONL 存在解析失败行时明确提示跳过条数，不把系统性失败静默显示成「全部成功」（M-062）
+    const errTotal = perr ? perr.syntax + perr.invalidItem : 0
+    if (errTotal > 0) toast(t('import.toast.parseSkippedLines', { count: errTotal }), 'info')
     onParsed(parsed.length)
     return parsed.length
   }
 
   const doFetch = async () => {
     if (!url.trim()) return
+    const seq = ++fetchSeq.current
     setLoading(true)
     clearEncryptedState()
+    // 开始抓取新 URL 即清空旧来源预览并禁用 Next；失败路径同样保证 raws 为空（F-34/M-045）
+    setFetchedUrl(null)
+    clearPreviewData()
     try {
       const text = await fetchText(url, headers, proxy)
+      if (seq !== fetchSeq.current) return
+      setFetchedUrl(url)
       const name = url.split('/').pop() || '云端导入'
       if (looksLikeEncryptedBundle(text)) {
         beginEncrypted(text, name)
@@ -149,9 +191,12 @@ export function useImportParse({ open, onParsed }: Options) {
         return
       }
       // 用 loadText 的返回值：raws 是 setState 后的旧值，首次恒为空串
-      const n = await loadText(text, name)
+      const n = await loadText(text, name, seq)
+      if (seq !== fetchSeq.current) return
       toast(t('import.toast.parsed', { count: n }), 'info')
     } catch (e) {
+      if (seq !== fetchSeq.current) return
+      clearPreviewData()
       // 桌面端已经没有 CORS 问题，提示「换代理」只会误导
       toast(
         HAS_NATIVE_HTTP
@@ -160,7 +205,7 @@ export function useImportParse({ open, onParsed }: Options) {
         'error',
       )
     } finally {
-      setLoading(false)
+      if (seq === fetchSeq.current) setLoading(false)
     }
   }
 
@@ -247,7 +292,8 @@ export function useImportParse({ open, onParsed }: Options) {
     mode,
     setMode: changeMode,
     url,
-    setUrl,
+    setUrl: changeUrl,
+    fetchedUrl,
     format,
     setFormat,
     proxy,
@@ -260,6 +306,7 @@ export function useImportParse({ open, onParsed }: Options) {
     setFile,
     loading,
     raws,
+    parseErrors,
     mapping,
     detectedFmt,
     sourceName,

@@ -32,8 +32,8 @@ export interface Toast {
   id: string
   message: string
   kind: 'ok' | 'error' | 'info'
-  /** 可选动作按钮（如「撤销」）；点击执行后 toast 关闭 */
-  action?: { label: string; onClick: () => void }
+  /** 可选动作按钮（如「撤销」）；点击执行后 toast 关闭。sticky=true 时常驻直到点击或手动关闭（如 PWA 新版本提示） */
+  action?: { label: string; onClick: () => void; sticky?: boolean }
 }
 
 export type { UndoEvent }
@@ -270,6 +270,8 @@ export const useUI = create<UIStore>((set, get) => ({
   toast: (message, kind = 'ok', action) => {
     const id = Math.random().toString(36).slice(2)
     set((s) => ({ toasts: [...s.toasts, { id, message, kind, action }] }))
+    // sticky 提示（如新版本更新）常驻直到用户点击动作或手动关闭，不自动消失
+    if (action?.sticky) return
     // 带动作的 toast（如撤销）多留一会儿，给用户反应时间
     const timer = setTimeout(
       () => {

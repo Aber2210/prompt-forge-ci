@@ -60,8 +60,13 @@ jobs:
       - name: Rust clippy
         working-directory: src-tauri
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Install ffmpeg (Chocolatey)
+        run: choco install ffmpeg -y --no-progress
+      # QA-19：windows-latest 安装 ffmpeg 后强制真实 ffmpeg 拼接测试运行，不再无 ffmpeg 静默跳过
       - name: Rust unit tests
         working-directory: src-tauri
+        env:
+          PF_REQUIRE_REAL_FFMPEG: '1'
         run: cargo test --locked
 
   audit:
@@ -359,7 +364,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel]
+        # macOS 用 arm64 macos-15：Homebrew 自 2026-09 起停止为 Intel x86_64 构建 bottle（Tier 3），
+        # Intel 上 brew install ffmpeg 只能源码编译依赖链导致超时；arm64 bottle 1-2 分钟装好跑真实 ffmpeg 测试。
+        # Intel macOS 编译/打包覆盖仍由下方 package job 的 macos-15-intel 承担。
+        os: [ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     steps:
@@ -382,18 +390,34 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libsoup-3.0-dev ffmpeg
+      # QA-19：macOS (arm64) 同样安装 ffmpeg，使 macOS 不再恒跳过真实拼接测试。
+      # Homebrew 7 默认 ask 交互确认在 CI 常开 stdin 上有阻塞风险，显式 --no-ask + HOMEBREW_NO_ASK=1；
+      # arm64 macos-15 为 Homebrew Tier 1 有官方 bottle，10 分钟超时护栏兜底，装完核验 libx264 编码器存在。
+      - name: Install macOS ffmpeg
+        if: runner.os == 'macOS'
+        timeout-minutes: 10
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+          HOMEBREW_NO_ASK: '1'
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+        run: |
+          brew install --formula --no-ask ffmpeg
+          command -v ffmpeg
+          ffmpeg -version
+          ffmpeg -hide_banner -encoders 2>/dev/null | grep libx264
       - name: Rust format check
         working-directory: src-tauri
         run: cargo fmt --check
       - name: Rust clippy (all targets)
         working-directory: src-tauri
         run: cargo clippy --locked --all-targets -- -D warnings
-      # Linux（ubuntu）已安装 ffmpeg：强制真实 ffmpeg 拼接集成测试必须真实运行而非跳过（PF_REQUIRE_REAL_FFMPEG=1）；
-      # macOS 未安装 ffmpeg，真实 ffmpeg 测试自动跳过，其余测试（含 >64MB 流式下载本地 HTTP 集成测试）照常运行。
+      # Linux 与 macOS 均已安装 ffmpeg：强制真实 ffmpeg 拼接集成测试必须真实运行而非跳过（PF_REQUIRE_REAL_FFMPEG=1）。
+      # 托管 runner 实跑结果见 docs/RELEASE.md 第 9 节。
       - name: Rust unit tests
         working-directory: src-tauri
         env:
-          PF_REQUIRE_REAL_FFMPEG: ${{ matrix.os == 'ubuntu-latest' && '1' || '' }}
+          PF_REQUIRE_REAL_FFMPEG: '1'
         run: cargo test --locked
 
   package:

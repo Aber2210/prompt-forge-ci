@@ -5,7 +5,8 @@
 import { db, getSetting, setSetting } from './db.ts'
 import type { ProjectBundle, SyncBundle, WebdavConfig } from './types.ts'
 import { buildProjectBundles } from './project-bundles.ts'
-import { normalizeConfig } from './webdav.ts'
+import { normalizeConfig, testConnection as runWebdavTest } from './webdav.ts'
+import { toWireTomb } from './tombstones.ts'
 import { markOpenFailure, openFromStorage, sealForStorage } from './secrets.ts'
 import {
   HAS_SECRET_VAULT,
@@ -14,6 +15,7 @@ import {
   migrateVaultCredential,
   originOfUrl,
   planWebdavVaultSave,
+  validateVaultHeadersInput,
   vaultOps,
   vaultStatusMatches,
   WEBDAV_HEADERS_REF,
@@ -24,10 +26,11 @@ import {
 
 /* ---------------- 配置存取 ---------------- */
 
-// 配置缓存：浏览器端缓存解密后的明文；Tauri 安全凭据库路径缓存的对象不含密码/自定义头/
-// 同步口令的明文（只有 hasPassword/hasHeaders/hasPassphrase 标志），自动同步每 60s 轮询
-// 无需重复读库。凭据变更时经 saveWebdavConfig 刷新，清空数据时经 invalidateWebdavConfigCache 失效。
-let cachedConfig: WebdavConfig | null = null
+// 配置缓存：绑定存储原始内容签名与调用方 ops 引用。命中条件要求 settings 原始 JSON 未变
+// （跨标签页/外部 setSetting 修改会让签名失配自动重读）且注入的 ops 引用相同；同时免掉重复迁移/解密开销。
+let cachedConfig: { cfg: WebdavConfig; sig: string; opsRef: VaultOps } | null = null
+
+const rawSig = (raw: unknown): string => JSON.stringify(raw ?? null)
 
 /** 使配置缓存失效（清空数据等场景），下次 getWebdavConfig 重新读库 + 解密 */
 export function invalidateWebdavConfigCache(): void {
@@ -43,7 +46,16 @@ export interface WebdavVaultDeps {
 const defaultWebdavVaultDeps: WebdavVaultDeps = { useVault: HAS_SECRET_VAULT, ops: vaultOps }
 
 function stripTransient(cfg: WebdavConfig): WebdavConfig {
-  const { hasPassword: _hasPassword, hasHeaders: _hasHeaders, hasPassphrase: _hasPassphrase, ...rest } = cfg
+  const {
+    hasPassword: _hasPassword,
+    hasHeaders: _hasHeaders,
+    hasPassphrase: _hasPassphrase,
+    transientAuthRefs: _transientAuthRefs,
+    ...rest
+  } = cfg as WebdavConfig & { clearPassword?: boolean; clearHeaders?: boolean; clearPassphrase?: boolean }
+  delete (rest as Record<string, unknown>).clearPassword
+  delete (rest as Record<string, unknown>).clearHeaders
+  delete (rest as Record<string, unknown>).clearPassphrase
   return rest
 }
 
@@ -56,23 +68,21 @@ async function safeVaultStatus(id: string, ops: VaultOps): Promise<VaultStatus |
 }
 
 export async function getWebdavConfig(deps: WebdavVaultDeps = defaultWebdavVaultDeps): Promise<WebdavConfig> {
-  if (cachedConfig) return cachedConfig
   const raw = await getSetting<Partial<WebdavConfig> | null>('webdav:config', null)
+  const inSig = rawSig(raw)
+  if (cachedConfig && cachedConfig.sig === inSig && cachedConfig.opsRef === deps.ops) return cachedConfig.cfg
   const cfg = normalizeConfig(raw)
+  let effectiveRaw: unknown = raw
   if (deps.useVault) {
-    const origin = originOfUrl(cfg.url)
-    const storedCfg = stripTransient(cfg)
-    let dirty = false
+    let origin = originOfUrl(cfg.url)
+    const toClear = { password: false, headers: false, passphrase: false }
     let passwordStatus: VaultStatus | null
     let headersStatus: VaultStatus | null
     let passphraseStatus: VaultStatus | null
 
     if (cfg.password) {
       const r = await migrateVaultCredential(WEBDAV_PASSWORD_REF, cfg.password, 'basic', origin, deps.ops)
-      if (r.clearStored) {
-        storedCfg.password = ''
-        dirty = true
-      }
+      toClear.password = r.clearStored
       if (r.failed) {
         markOpenFailure()
         passwordStatus = null
@@ -84,10 +94,7 @@ export async function getWebdavConfig(deps: WebdavVaultDeps = defaultWebdavVault
 
     if (cfg.headers) {
       const r = await migrateVaultCredential(WEBDAV_HEADERS_REF, cfg.headers, 'headers', origin, deps.ops)
-      if (r.clearStored) {
-        storedCfg.headers = undefined
-        dirty = true
-      }
+      toClear.headers = r.clearStored
       if (r.failed) {
         markOpenFailure()
         headersStatus = null
@@ -99,10 +106,7 @@ export async function getWebdavConfig(deps: WebdavVaultDeps = defaultWebdavVault
 
     if (cfg.passphrase) {
       const r = await migrateVaultCredential(PASSPHRASE_REF, cfg.passphrase, 'passphrase', LOCAL_ORIGIN, deps.ops)
-      if (r.clearStored) {
-        storedCfg.passphrase = undefined
-        dirty = true
-      }
+      toClear.passphrase = r.clearStored
       if (r.failed) {
         markOpenFailure()
         passphraseStatus = null
@@ -112,7 +116,37 @@ export async function getWebdavConfig(deps: WebdavVaultDeps = defaultWebdavVault
       if (passphraseStatus?.broken) markOpenFailure()
     }
 
-    if (dirty) await setSetting('webdav:config', storedCfg)
+    // 迁移 await 完成后重读最新存储，只擦除「当前值仍等于 t0 已迁移值」的字段，
+    // 保留迁移窗口内并发写入的 url/auto 等新配置（F-05），并让返回状态基于最新 url 来源判定。
+    const needsWrite = toClear.password || toClear.headers || toClear.passphrase
+    const latestRaw = needsWrite ? await getSetting<Partial<WebdavConfig> | null>('webdav:config', null) : raw
+    if (needsWrite) {
+      const latest = normalizeConfig(latestRaw)
+      const storedNext = stripTransient(latest)
+      let changed = false
+      if (toClear.password && latestRaw?.password === raw?.password) {
+        storedNext.password = ''
+        changed = true
+      }
+      if (toClear.headers && latestRaw?.headers === raw?.headers) {
+        storedNext.headers = undefined
+        changed = true
+      }
+      if (toClear.passphrase && latestRaw?.passphrase === raw?.passphrase) {
+        storedNext.passphrase = undefined
+        changed = true
+      }
+      if (changed) {
+        await setSetting('webdav:config', storedNext)
+        effectiveRaw = storedNext
+      } else {
+        effectiveRaw = latestRaw ?? raw
+      }
+    } else {
+      effectiveRaw = raw
+    }
+    Object.assign(cfg, normalizeConfig(effectiveRaw as Partial<WebdavConfig>))
+    origin = originOfUrl(cfg.url)
 
     // 密码、自定义头与同步口令只暴露「是否已保存」；明文永不经此函数回到组件/请求
     cfg.password = ''
@@ -128,9 +162,9 @@ export async function getWebdavConfig(deps: WebdavVaultDeps = defaultWebdavVault
     if (cfg.passphrase) cfg.passphrase = await openFromStorage(cfg.passphrase)
     cfg.hasPassword = !!cfg.password
     cfg.hasHeaders = !!cfg.headers
-    cfg.hasPassphrase = false
+    cfg.hasPassphrase = !!(cfg.passphrase ?? '').trim()
   }
-  cachedConfig = cfg
+  cachedConfig = { cfg, sig: rawSig(effectiveRaw), opsRef: deps.ops }
   return cfg
 }
 
@@ -197,7 +231,7 @@ async function saveVaultWebdavConfig(
     passphrase: '',
     hasPassphrase: plan.passphrase.has,
   }
-  cachedConfig = result
+  cachedConfig = { cfg: result, sig: rawSig(storedCfg), opsRef: deps.ops }
   return result
 }
 
@@ -229,19 +263,76 @@ export async function saveWebdavConfig(
     ...stripTransient(next),
     hasPassword: !!next.password,
     hasHeaders: !!next.headers,
-    hasPassphrase: false,
+    hasPassphrase: !!(next.passphrase ?? '').trim(),
   }
-  cachedConfig = result // 缓存刷新为明文态，后续请求直接复用
+  cachedConfig = { cfg: result, sig: rawSig(stored), opsRef: deps.ops } // 缓存刷新为明文态，后续请求直接复用
   return result
 }
 
-/** 清除已保存的 WebDAV 密码与自定义请求头（面板手动清理入口） */
+/** 清除已保存的 WebDAV 密码、自定义请求头与同步口令（共享电脑/交接前清理入口） */
 export function clearWebdavCredentials(deps: WebdavVaultDeps = defaultWebdavVaultDeps): Promise<WebdavConfig> {
-  return saveWebdavConfig({ password: '', headers: undefined }, { clearPassword: true, clearHeaders: true }, deps)
+  return saveWebdavConfig(
+    { password: '', passphrase: '', headers: undefined },
+    { clearPassword: true, clearHeaders: true, clearPassphrase: true },
+    deps,
+  )
 }
 
 export function isConfigured(cfg: WebdavConfig): boolean {
   return !!cfg.url.trim()
+}
+
+/**
+ * 测试连接不持久化草稿配置（F-30）：
+ * - 非 vault：直接用内存草稿参数请求，不写 settings；
+ * - vault：草稿里新输入的密码/自定义头用「一次性临时 vault 条目」注册（测试后 finally 删除），
+ *   不覆盖正式 webdav:password / webdav:headers 条目，也不执行 clearPassword 删除已存凭据。
+ */
+export async function testWebdavDraft(
+  cfg: WebdavConfig & { clearPassword?: boolean; clearHeaders?: boolean },
+  deps: WebdavVaultDeps = defaultWebdavVaultDeps,
+) {
+  if (!deps.useVault) return runWebdavTest(cfg)
+  const origin = originOfUrl(cfg.url)
+  const tempIds: string[] = []
+  const authRefs: string[] = []
+  try {
+    if (origin) {
+      const inputPw = cfg.password ?? ''
+      if (!cfg.clearPassword && inputPw) {
+        const id = `webdav:test-pw-${crypto.randomUUID()}`
+        await deps.ops.set(id, inputPw, 'basic', origin)
+        tempIds.push(id)
+        authRefs.push(id)
+      } else if (!cfg.clearPassword) {
+        const existing = await safeVaultStatus(WEBDAV_PASSWORD_REF, deps.ops)
+        if (vaultStatusMatches(existing, origin, 'basic')) authRefs.push(WEBDAV_PASSWORD_REF)
+      }
+
+      const inputHeaders = (cfg.headers ?? '').trim()
+      if (!cfg.clearHeaders && inputHeaders) {
+        const err = validateVaultHeadersInput(inputHeaders)
+        if (err) throw new Error(err)
+        const id = `webdav:test-hd-${crypto.randomUUID()}`
+        await deps.ops.set(id, inputHeaders, 'headers', origin)
+        tempIds.push(id)
+        authRefs.push(id)
+      } else if (!cfg.clearHeaders) {
+        const existing = await safeVaultStatus(WEBDAV_HEADERS_REF, deps.ops)
+        if (vaultStatusMatches(existing, origin, 'headers')) authRefs.push(WEBDAV_HEADERS_REF)
+      }
+    }
+    return await runWebdavTest({
+      ...cfg,
+      password: '',
+      headers: undefined,
+      hasPassword: false,
+      hasHeaders: false,
+      transientAuthRefs: authRefs,
+    })
+  } finally {
+    await Promise.all(tempIds.map((id) => deps.ops.remove(id).catch(() => {})))
+  }
 }
 
 /* ---------------- 设备标识 ---------------- */
@@ -311,7 +402,8 @@ export async function buildBundle(): Promise<SyncBundle> {
     tags,
     sources: safeSources,
     // 墓碑不按时间过滤：删除记录必须长期保留，否则离线超过保留期的设备会复活已删条目
-    tombstones,
+    // 存储行使用复合 id + entityId，对外同步/备份包输出线格式裸 id（F-02）
+    tombstones: tombstones.map(toWireTomb),
     projects: projectBundles,
   }
 }

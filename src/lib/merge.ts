@@ -5,7 +5,8 @@
  * 合并结果保留本地版（并列时本地胜出），但远端版完整留档在 SyncConflict 里，
  * 供事后逐条改判（改用远端版 / 两者都留）——只存 diff 文本无法执行改判。
  */
-import type { EntityKind, Group, ProjectBundle, Prompt, Source, SyncBundle, Tag } from './types.ts'
+import type { EntityKind, Group, ProjectBundle, Prompt, Source, SyncBundle, Tag, Tombstone } from './types.ts'
+import { tombKey, tombRawId } from './tombstones.ts'
 import { isPrompt } from './prompt-meta.ts'
 import { canonicalEqual } from './canon.ts'
 import { clampBundleTs } from './syncguard.ts'
@@ -48,34 +49,29 @@ function entityDiffText(x: unknown, kind: EntityKind): string {
 
 const stampOf = (x: { updatedAt?: number; createdAt?: number }) => x.updatedAt ?? x.createdAt ?? 0
 
+const VALID_TOMB_KINDS = new Set<string>(['prompt', 'group', 'tag', 'source', 'project'])
+
 /** 合并后墓碑只剩 id + 时间，用 id 前缀还原实体类型（兜底用，正常应来自原始墓碑） */
 const inferKind = (id: string): EntityKind =>
   id.startsWith('grp_') ? 'group' : id.startsWith('tag_') ? 'tag' : id.startsWith('src_') ? 'source' : 'prompt'
 
-interface MergeInput<T extends { id: string }> {
+interface MergeCoreSpec<T> {
   local: T[]
   remote: T[]
-  /** 已合并好的墓碑（id → 最晚删除时间），全量一次计算后由各实体复用 */
   tomb: Map<string, number>
+  idOf: (x: T) => string
+  stampOf: (x: T) => number
+  labelOf: (x: T) => string
 }
 
-/** 合并两端墓碑：同一 id 取最晚删除时间（只算一次，避免 5 类实体各合并一份全量 Map） */
-function mergeTombMaps(local: Map<string, number>, remote: Map<string, number>): Map<string, number> {
-  const merged = new Map(local)
-  for (const [id, t] of remote) {
-    const cur = merged.get(id) ?? 0
-    if (t > cur) merged.set(id, t)
-  }
-  return merged
-}
-
-function mergeEntities<T extends { id: string }>(
-  kind: EntityKind,
-  { local, remote, tomb: tombMap }: MergeInput<T>,
-  stats: MergeStats,
-): { items: T[] } {
-  const localMap = new Map(local.map((x) => [x.id, x]))
-  const remoteMap = new Map(remote.map((x) => [x.id, x]))
+/**
+ * 实体/项目共用合并主循环（M-067 去重：消除 mergeEntities 与 mergeProjects 55 行复制）。
+ * LWW、同分冲突留档、墓碑优先逻辑只维护一份；stats.deleted 只在墓碑实际压掉现存行时累加（M-069）。
+ */
+function mergeCore<T>(kind: EntityKind, spec: MergeCoreSpec<T>, stats: MergeStats): { items: T[] } {
+  const { local, remote, tomb: tombMap, idOf, stampOf: stamp, labelOf } = spec
+  const localMap = new Map(local.map((x) => [idOf(x), x]))
+  const remoteMap = new Map(remote.map((x) => [idOf(x), x]))
   const ids = new Set([...localMap.keys(), ...remoteMap.keys()])
   const items: T[] = []
 
@@ -85,15 +81,15 @@ function mergeEntities<T extends { id: string }>(
     if (!l && !r) continue
 
     const tomb = tombMap.get(id) ?? 0
-    const ls = l ? stampOf(l as { updatedAt?: number; createdAt?: number }) : 0
-    const rs = r ? stampOf(r as { updatedAt?: number; createdAt?: number }) : 0
+    const ls = l ? stamp(l) : 0
+    const rs = r ? stamp(r) : 0
 
     // 墓碑最优先：只要删除时间晚于任何现存版本，就保持删除。
-    // 必须在「只有一方有」的分支之前判断，否则对端已删除的条目
-    // 会被本端仅有的一份重新推回去（删除无法传播的经典 bug）。
-    if (tomb > Math.max(ls, rs)) continue
+    if (tomb > Math.max(ls, rs)) {
+      stats.deleted++
+      continue
+    }
 
-    // 只有一方有 → 新增
     if (!l) {
       items.push(r as T)
       stats.pulled++
@@ -105,14 +101,13 @@ function mergeEntities<T extends { id: string }>(
       continue
     }
 
-    // 两边都有：以更新时间为准（last-write-wins）
     if (ls === rs && !canonicalEqual(l, r)) {
       stats.conflicts++
       if (stats.conflictItems.length < CONFLICT_ITEMS_CAP) {
         stats.conflictItems.push({
           id,
           kind,
-          label: entityLabel(l),
+          label: labelOf(l),
           localText: entityDiffText(l, kind),
           remoteText: entityDiffText(r, kind),
           localEntity: l,
@@ -122,7 +117,6 @@ function mergeEntities<T extends { id: string }>(
     }
     const winner = rs > ls ? r : l
     items.push(winner as T)
-    // 统计：只在内容确实变化时计数（避免假 pulled/pushed）
     if (!canonicalEqual(l, r)) {
       if (rs > ls) stats.pulled++
       else stats.pushed++
@@ -130,6 +124,25 @@ function mergeEntities<T extends { id: string }>(
   }
 
   return { items }
+}
+
+function mergeEntities<T extends { id: string }>(
+  kind: EntityKind,
+  { local, remote, tomb: tombMap }: { local: T[]; remote: T[]; tomb: Map<string, number> },
+  stats: MergeStats,
+): { items: T[] } {
+  return mergeCore<T>(
+    kind,
+    {
+      local,
+      remote,
+      tomb: tombMap,
+      idOf: (x) => x.id,
+      stampOf: (x) => stampOf(x as { updatedAt?: number; createdAt?: number }),
+      labelOf: entityLabel,
+    },
+    stats,
+  )
 }
 
 /**
@@ -194,55 +207,19 @@ function mergeProjects(
   tombMap: Map<string, number>,
   stats: MergeStats,
 ): { items: ProjectBundle[] } {
-  const localMap = new Map(local.map((b) => [b.project.id, b]))
-  const remoteMap = new Map(remote.map((b) => [b.project.id, b]))
-  const ids = new Set([...localMap.keys(), ...remoteMap.keys()])
-  const items: ProjectBundle[] = []
-
-  for (const id of ids) {
-    const l = localMap.get(id)
-    const r = remoteMap.get(id)
-    if (!l && !r) continue
-
-    const tomb = tombMap.get(id) ?? 0
-    const ls = l ? (l.project.updatedAt ?? l.project.createdAt ?? 0) : 0
-    const rs = r ? (r.project.updatedAt ?? r.project.createdAt ?? 0) : 0
-    if (tomb > Math.max(ls, rs)) continue
-
-    if (!l) {
-      items.push(r as ProjectBundle)
-      stats.pulled++
-      continue
-    }
-    if (!r) {
-      items.push(l)
-      stats.pushed++
-      continue
-    }
-
-    if (ls === rs && !canonicalEqual(l, r)) {
-      stats.conflicts++
-      if (stats.conflictItems.length < CONFLICT_ITEMS_CAP) {
-        stats.conflictItems.push({
-          id,
-          kind: 'project',
-          label: l.project.title,
-          localText: JSON.stringify(l, null, 2),
-          remoteText: JSON.stringify(r, null, 2),
-          localEntity: l,
-          remoteEntity: r,
-        })
-      }
-    }
-    const winner = rs > ls ? r : l
-    items.push(winner as ProjectBundle)
-    if (!canonicalEqual(l, r)) {
-      if (rs > ls) stats.pulled++
-      else stats.pushed++
-    }
-  }
-
-  return { items }
+  // 与 mergeEntities 共用 mergeCore（M-067）；项目以 project.updatedAt 与 project.title 参与比较
+  return mergeCore<ProjectBundle>(
+    'project',
+    {
+      local,
+      remote,
+      tomb: tombMap,
+      idOf: (b) => b.project.id,
+      stampOf: (b) => stampOf(b.project),
+      labelOf: (b) => b.project.title,
+    },
+    stats,
+  )
 }
 
 export function mergeBundles(localIn: SyncBundle, remoteIn: SyncBundle): { bundle: SyncBundle; stats: MergeStats } {
@@ -253,44 +230,88 @@ export function mergeBundles(localIn: SyncBundle, remoteIn: SyncBundle): { bundl
   // “远端明确没有项目”而删光本地项目。只有任一端声明过 projects 才输出该字段。
   const hasProjects = localIn.projects !== undefined || remoteIn.projects !== undefined
   const stats: MergeStats = { pulled: 0, pushed: 0, deleted: 0, conflicts: 0, conflictItems: [] }
-  const localTomb = new Map(local.tombstones.map((t) => [t.id, t.deletedAt]))
-  const remoteTomb = new Map((remote.tombstones ?? []).map((t) => [t.id, t.deletedAt]))
-  // 墓碑只合并一次，五类实体共用同一份 Map（原实现每个实体各合并一遍全量墓碑）
-  const tomb = mergeTombMaps(localTomb, remoteTomb)
+  // 墓碑按 (kind, 裸 id) 身份合并：不同 kind 共用同一裸 id 时互不影响（F-02/M-068）；
+  // 兼容旧包缺 kind 字段时按 id 前缀推断；线格式输出为 { id, deletedAt, kind }，有 deviceId 时一并保留（DEV-18）。
+  const mergedTombsInfo = new Map<string, { kind: EntityKind; rawId: string; deletedAt: number; deviceId?: string }>()
+  const allTombs: Tombstone[] = [...(local.tombstones ?? []), ...(remote.tombstones ?? [])]
+  for (const rawT of allTombs) {
+    const rawId = tombRawId(rawT)
+    const kind: EntityKind = rawT.kind && VALID_TOMB_KINDS.has(rawT.kind) ? rawT.kind : inferKind(rawId)
+    const k = tombKey(kind, rawId)
+    const prev = mergedTombsInfo.get(k)
+    const dev = typeof rawT.deviceId === 'string' && rawT.deviceId ? rawT.deviceId : undefined
+    if (!prev || rawT.deletedAt > prev.deletedAt) {
+      const keepDev = dev ?? prev?.deviceId
+      mergedTombsInfo.set(k, { kind, rawId, deletedAt: rawT.deletedAt, ...(keepDev ? { deviceId: keepDev } : {}) })
+    } else if (rawT.deletedAt === prev.deletedAt && dev && (!prev.deviceId || dev < prev.deviceId)) {
+      // 同 deletedAt 并列时取字典序最小 deviceId，保证合并与两端输入顺序无关（交换律）
+      mergedTombsInfo.set(k, { ...prev, deviceId: dev })
+    }
+  }
+  const kindTombMaps = new Map<EntityKind, Map<string, number>>()
+  for (const info of mergedTombsInfo.values()) {
+    let m = kindTombMaps.get(info.kind)
+    if (!m) {
+      m = new Map()
+      kindTombMaps.set(info.kind, m)
+    }
+    m.set(info.rawId, Math.max(m.get(info.rawId) ?? 0, info.deletedAt))
+  }
+  const emptyTomb = new Map<string, number>()
+  const tombOf = (kind: EntityKind): Map<string, number> => kindTombMaps.get(kind) ?? emptyTomb
 
-  const p = mergeEntities<Prompt>('prompt', { local: local.prompts, remote: remote.prompts ?? [], tomb }, stats)
-  const g = mergeEntities<Group>('group', { local: local.groups, remote: remote.groups ?? [], tomb }, stats)
-  const tRaw = mergeEntities<Tag>('tag', { local: local.tags, remote: remote.tags ?? [], tomb }, stats)
-  const s = mergeEntities<Source>('source', { local: local.sources, remote: remote.sources ?? [], tomb }, stats)
-  const pr = mergeProjects(local.projects ?? [], remote.projects ?? [], tomb, stats)
+  const p = mergeEntities<Prompt>(
+    'prompt',
+    { local: local.prompts, remote: remote.prompts ?? [], tomb: tombOf('prompt') },
+    stats,
+  )
+  const g = mergeEntities<Group>(
+    'group',
+    { local: local.groups, remote: remote.groups ?? [], tomb: tombOf('group') },
+    stats,
+  )
+  const tRaw = mergeEntities<Tag>('tag', { local: local.tags, remote: remote.tags ?? [], tomb: tombOf('tag') }, stats)
+  const s = mergeEntities<Source>(
+    'source',
+    { local: local.sources, remote: remote.sources ?? [], tomb: tombOf('source') },
+    stats,
+  )
+  const pr = mergeProjects(local.projects ?? [], remote.projects ?? [], tombOf('project'), stats)
 
   // 标签按名字折叠：标签 id 是各设备本地生成的，同名标签在两台设备上 id 不同，
   // 不折叠会导致每同步一次标签就翻倍。prompt 引用标签用的是名字，所以折叠是安全的。
   const { items: tags, aliasIds, aliasToCanonical } = dedupeTags(tRaw.items)
   const rewrittenPrompts = rewriteTagRefs(p.items, aliasToCanonical)
 
-  // 只保留「确实已被删除」的墓碑，避免无限膨胀
+  // 只保留「同 kind 对应实体已不存活」的墓碑：按 (kind, 裸 id) 判断存活，避免跨 kind 同 id 误删墓碑
   const alive = new Set<string>([
-    ...p.items.map((x) => x.id),
-    ...g.items.map((x) => x.id),
-    ...tags.map((x) => x.id),
-    ...s.items.map((x) => x.id),
-    ...pr.items.map((b) => b.project.id),
+    ...p.items.map((x) => tombKey('prompt', x.id)),
+    ...g.items.map((x) => tombKey('group', x.id)),
+    ...tags.map((x) => tombKey('tag', x.id)),
+    ...s.items.map((x) => tombKey('source', x.id)),
+    ...pr.items.map((b) => tombKey('project', b.project.id)),
   ])
-  const mergedTombs = new Map<string, number>()
-  for (const [id, at] of tomb) {
-    if (alive.has(id)) continue
-    // 不按时间淘汰：删除记录是跨设备传播的唯一依据，丢掉会让离线设备复活条目
-    mergedTombs.set(id, at)
+  const outTombs = new Map<string, { id: string; deletedAt: number; kind: EntityKind; deviceId?: string }>()
+  for (const info of mergedTombsInfo.values()) {
+    if (alive.has(tombKey(info.kind, info.rawId))) continue
+    outTombs.set(tombKey(info.kind, info.rawId), {
+      id: info.rawId,
+      deletedAt: info.deletedAt,
+      kind: info.kind,
+      ...(info.deviceId ? { deviceId: info.deviceId } : {}),
+    })
   }
-  // 被折叠掉的别名标签也要作为墓碑传播，否则对端本地的重复行删不掉
+  // 被折叠掉的别名标签也要作为墓碑传播，否则对端本地的重复行删不掉；
+  // 这些标签行是本次合并真实移除的行，计入 stats.deleted（而历史保留墓碑不计入，M-069）。
   const now = Date.now()
-  for (const id of aliasIds) if (!alive.has(id)) mergedTombs.set(id, now)
-  stats.deleted = mergedTombs.size
-
-  // 用原始墓碑里记录的 kind，缺失时按 id 前缀推断
-  const kindOf = new Map<string, EntityKind>()
-  for (const t of [...local.tombstones, ...(remote.tombstones ?? [])]) kindOf.set(t.id, t.kind)
+  let foldedTags = 0
+  for (const id of aliasIds) {
+    if (alive.has(tombKey('tag', id))) continue
+    foldedTags++
+    const k = tombKey('tag', id)
+    if (!outTombs.has(k)) outTombs.set(k, { id, deletedAt: now, kind: 'tag' })
+  }
+  stats.deleted += foldedTags
 
   return {
     bundle: {
@@ -304,7 +325,7 @@ export function mergeBundles(localIn: SyncBundle, remoteIn: SyncBundle): { bundl
       tags,
       sources: s.items,
       ...(hasProjects ? { projects: pr.items } : {}),
-      tombstones: [...mergedTombs].map(([id, deletedAt]) => ({ id, deletedAt, kind: kindOf.get(id) ?? inferKind(id) })),
+      tombstones: [...outTombs.values()],
     },
     stats,
   }

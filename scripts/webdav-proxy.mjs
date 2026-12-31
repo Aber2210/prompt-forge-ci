@@ -26,11 +26,14 @@ import http from 'node:http'
 import https from 'node:https'
 import crypto from 'node:crypto'
 import dns from 'node:dns'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 
 const PORT = Number(process.env.PORT || 8787)
 const HOST = process.env.HOST || '127.0.0.1'
 const ALLOW_PRIVATE = process.env.ALLOW_PRIVATE === '1'
 const PF_TOKEN = (process.env.PF_TOKEN || '').trim()
+const UPSTREAM_TIMEOUT_MS = Math.max(200, Number(process.env.WEBDAV_PROXY_TIMEOUT_MS) || 120_000)
 const ALLOW_HOSTS = (process.env.ALLOW_HOSTS || '')
   .split(',')
   .map((s) => s.trim().toLowerCase())
@@ -89,22 +92,27 @@ function isPrivateIp(ip) {
   if (ip.includes(':')) {
     const h = ip.toLowerCase()
     if (h === '::1' || h === '::') return true
-    if (h.startsWith('fc') || h.startsWith('fd')) return true // fc00::/7 唯一本地
-    if (/^fe[89ab]/.test(h)) return true // fe80::/10 链路本地
-    if (h.startsWith('ff')) return true // ff00::/8 组播
+    const first = h.split(':')[0]
+    const seg0 = first ? parseInt(first, 16) : 0
+    if (Number.isFinite(seg0) && seg0 >= 0 && seg0 <= 0xffff) {
+      if ((seg0 & 0xfe00) === 0xfc00) return true // fc00::/7 唯一本地
+      if ((seg0 & 0xffc0) === 0xfe80) return true // fe80::/10 链路本地
+      if ((seg0 & 0xff00) === 0xff00) return true // ff00::/8 组播
+    }
     return false
   }
   const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
   if (!m) return false
   const a = Number(m[1])
   const b = Number(m[2])
+  const c = Number(m[3])
   if (a === 0 || a === 10 || a === 127) return true // 未指定 / 私网 / 环回
   if (a === 172 && b >= 16 && b <= 31) return true // 私网
   if (a === 192 && b === 168) return true // 私网
   if (a === 169 && b === 254) return true // 链路本地（云元数据）
   if (a === 100 && b >= 64 && b <= 127) return true // CGNAT 100.64/10（含 100.100.100.200）
   if (a === 198 && (b === 18 || b === 19)) return true // 基准测试 198.18/15
-  if (a === 192 && b === 0) return true // IETF 协议分配 192.0.0.0/24
+  if (a === 192 && b === 0 && c === 0) return true // IETF 协议分配 192.0.0.0/24（M-095 精确 /24）
   if (a >= 224) return true // 组播 224/4 + 保留 + 广播
   return false
 }
@@ -271,6 +279,27 @@ const server = http.createServer(async (req, res) => {
   if (!headers['host']) headers['host'] = target.host
 
   const mod = target.protocol === 'https:' ? https : http
+  let clientGone = false
+  let upStreamRes = null
+
+  const abortUpstream = (reason) => {
+    if (clientGone) return
+    clientGone = true
+    try {
+      req.unpipe(upstream)
+    } catch {
+      /* ignore */
+    }
+    if (upStreamRes) {
+      try {
+        upStreamRes.destroy()
+      } catch {
+        /* ignore */
+      }
+    }
+    upstream.destroy(reason instanceof Error ? reason : new Error(String(reason || 'client closed')))
+  }
+
   const upstream = mod.request(
     {
       hostname: connectAddr,
@@ -281,6 +310,16 @@ const server = http.createServer(async (req, res) => {
       servername: target.hostname,
     },
     (up) => {
+      upStreamRes = up
+      // 响应到达前客户端已断开：立即销毁上游响应流，不向已关闭 socket 写头
+      if (clientGone || res.destroyed || res.writableEnded) {
+        try {
+          up.destroy()
+        } catch {
+          /* ignore */
+        }
+        return
+      }
       const out = {}
       for (const [k, v] of Object.entries(up.headers ?? {})) {
         if (HOP_BY_HOP.has(k.toLowerCase())) continue
@@ -288,17 +327,27 @@ const server = http.createServer(async (req, res) => {
       }
       res.writeHead(up.statusCode ?? 502, out)
       up.pipe(res)
+      up.on('error', () => {
+        if (!res.writableEnded && !res.destroyed) res.destroy()
+      })
       // 只打印 origin + pathname，剥离 userinfo 与查询串，避免令牌进入终端回滚缓冲
       const safeTarget = `${target.origin}${target.pathname}`
       console.log(`  ${String(up.statusCode).padEnd(4)} ${req.method.padEnd(8)} ${safeTarget}`)
     },
   )
 
+  // 上游空闲/半开悬挂超时：销毁 upstream 连接触发 error 回 502（M-022）
+  upstream.setTimeout(UPSTREAM_TIMEOUT_MS, () => {
+    upstream.destroy(new Error(`上游 WebDAV 响应超时（>${UPSTREAM_TIMEOUT_MS}ms）`))
+  })
+
   upstream.on('error', (err) => {
+    if (res.writableEnded || res.destroyed) return
     if (res.headersSent) {
       res.end()
       return
     }
+    if (clientGone) return
     res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' })
     // 与成功日志同口径：剥离 userinfo 与查询串（?token= / DAV 凭据），避免进入终端/错误响应
     const safeTarget = `${target.origin}${target.pathname}`
@@ -306,28 +355,50 @@ const server = http.createServer(async (req, res) => {
     console.error(`  ERR  ${req.method.padEnd(8)} ${safeTarget} → ${err.message}`)
   })
 
+  // 客户端提前断开（请求中止、上传未完成断开或响应未完成关闭）→ 主动中止上游连接，不残留句柄（M-022）
+  res.on('close', () => {
+    if (!res.writableEnded) abortUpstream(new Error('客户端提前关闭连接'))
+  })
+  req.on('aborted', () => abortUpstream(new Error('客户端中止请求')))
+  req.on('close', () => {
+    if (!req.complete) abortUpstream(new Error('客户端请求体未完整即断开'))
+  })
+  if (req.aborted || res.destroyed) {
+    abortUpstream(new Error('客户端已断开'))
+    return
+  }
+
   req.pipe(upstream)
 })
 
-server.listen(PORT, HOST, () => {
-  console.log('')
-  console.log('  PromptForge WebDAV 本地代理已启动')
-  console.log(`  监听    http://${HOST}:${PORT}`)
-  console.log(`  白名单  ${ALLOW_HOSTS.length ? ALLOW_HOSTS.join(', ') : '（未设置；可用 ALLOW_HOSTS 环境变量限制）'}`)
-  console.log(`  私网    ${ALLOW_PRIVATE ? '允许（ALLOW_PRIVATE=1）' : '默认拒绝（内网 NAS 请 ALLOW_PRIVATE=1）'}`)
-  if (PF_TOKEN) {
-    console.log(`  鉴权    已开启。前端「代理地址」请填：http://${HOST}:${PORT}?token=${PF_TOKEN}`)
-  } else {
-    console.log('  鉴权    未开启（建议用 PF_TOKEN=随机串 启动）')
-  }
-  console.log('')
-  console.log('  在应用里：设置 → WebDAV 同步 → 连接模式选「本地代理」')
-  console.log('  Ctrl+C 退出')
-  console.log('')
-})
+// 仅在作为脚本直接执行时监听端口；被测试 import 时只导出纯判定函数、不占用监听端口
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 
-for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.on(sig, () => {
-    server.close(() => process.exit(0))
+if (isMain) {
+  server.listen(PORT, HOST, () => {
+    console.log('')
+    console.log('  PromptForge WebDAV 本地代理已启动')
+    console.log(`  监听    http://${HOST}:${PORT}`)
+    console.log(
+      `  白名单  ${ALLOW_HOSTS.length ? ALLOW_HOSTS.join(', ') : '（未设置；可用 ALLOW_HOSTS 环境变量限制）'}`,
+    )
+    console.log(`  私网    ${ALLOW_PRIVATE ? '允许（ALLOW_PRIVATE=1）' : '默认拒绝（内网 NAS 请 ALLOW_PRIVATE=1）'}`)
+    if (PF_TOKEN) {
+      console.log(`  鉴权    已开启。前端「代理地址」请填：http://${HOST}:${PORT}?token=${PF_TOKEN}`)
+    } else {
+      console.log('  鉴权    未开启（建议用 PF_TOKEN=随机串 启动）')
+    }
+    console.log('')
+    console.log('  在应用里：设置 → WebDAV 同步 → 连接模式选「本地代理」')
+    console.log('  Ctrl+C 退出')
+    console.log('')
   })
+
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      server.close(() => process.exit(0))
+    })
+  }
 }
+
+export { isPrivateIp, isPrivateHostLiteral }

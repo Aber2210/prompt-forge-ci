@@ -22,6 +22,58 @@ const PREFIX = '/dav'
 
 fs.mkdirSync(ROOT, { recursive: true })
 
+// ETag 稳定性（QA-13）：不能用 size-mtimeMs，因为 Windows NTFS 写后 mtimeMs 会延迟刷新，
+// 导致 PUT 刚返回的 ETag 在下一次 statSync 时已变化，正确的 If-Match 反被误判 412。
+// 这里为每个文件路径缓存强 ETag（首次读取按内容 md5 计算，后续只有服务端 PUT/MOVE/DELETE 才变更/失效），
+// 不依赖 mtimeMs 与 size 的时间刷新，同一文件未发生写入时 ETag 恒定。
+const etagCache = new Map()
+const cacheKeyOf = (fsPath) => path.resolve(fsPath)
+const contentMd5 = (fsPath) => crypto.createHash('md5').update(fs.readFileSync(fsPath)).digest('hex')
+
+function etagForFile(fsPath) {
+  const key = cacheKeyOf(fsPath)
+  const cached = etagCache.get(key)
+  if (cached) return cached
+  if (etagCache.size >= 50000) etagCache.clear()
+  const etag = contentMd5(fsPath)
+  etagCache.set(key, etag)
+  return etag
+}
+
+function setFileEtag(fsPath, body) {
+  const key = cacheKeyOf(fsPath)
+  if (etagCache.size >= 50000) etagCache.clear()
+  // 内容 md5 为基础强 ETag；同内容重写时也允许变化由 writeSeq 保证单调，避免「覆盖成功但 ETag 未变」误判
+  const etag = crypto.createHash('md5').update(body).update(`#${++etagWriteSeq}`).digest('hex')
+  etagCache.set(key, etag)
+  return etag
+}
+
+let etagWriteSeq = 0
+
+function invalidateEtagTree(fsPath) {
+  const prefix = cacheKeyOf(fsPath) + path.sep
+  for (const k of etagCache.keys()) {
+    if (k === cacheKeyOf(fsPath) || k.startsWith(prefix)) etagCache.delete(k)
+  }
+}
+
+function moveEtagTree(srcPath, destPath) {
+  const srcKey = cacheKeyOf(srcPath)
+  const destKey = cacheKeyOf(destPath)
+  const entries = []
+  for (const [k, v] of etagCache.entries()) {
+    if (k === srcKey || k.startsWith(srcKey + path.sep)) {
+      entries.push([k, v])
+      etagCache.delete(k)
+    }
+  }
+  invalidateEtagTree(destPath)
+  for (const [k, v] of entries) {
+    etagCache.set(destKey + k.slice(srcKey.length), v)
+  }
+}
+
 const toFs = (urlPath) => {
   let p = decodeURIComponent(urlPath)
   if (p.startsWith(PREFIX)) p = p.slice(PREFIX.length)
@@ -44,7 +96,7 @@ function entryXml(fsPath, href) {
   const st = fs.existsSync(fsPath) ? fs.statSync(fsPath) : null
   const isDir = st ? st.isDirectory() : true
   const name = path.basename(fsPath) || '/'
-  const etag = st && !isDir ? crypto.createHash('md5').update(`${st.size}-${st.mtimeMs}`).digest('hex') : ''
+  const etag = st && !isDir ? etagForFile(fsPath) : ''
   return `<D:response>
   <D:href>${xmlEscape(href)}</D:href>
   <D:propstat>
@@ -128,7 +180,7 @@ const server = http.createServer((req, res) => {
           res.writeHead(200, {
             'Content-Type': 'application/json; charset=utf-8',
             'Content-Length': st.size,
-            ETag: `"${crypto.createHash('md5').update(`${st.size}-${st.mtimeMs}`).digest('hex')}"`,
+            ETag: `"${etagForFile(fsPath)}"`,
           })
           fs.createReadStream(fsPath).pipe(res)
           return
@@ -136,10 +188,7 @@ const server = http.createServer((req, res) => {
         case 'PUT': {
           fs.mkdirSync(path.dirname(fsPath), { recursive: true })
           const existed = fs.existsSync(fsPath) && fs.statSync(fsPath).isFile()
-          const currentEtag = () => {
-            const st = fs.statSync(fsPath)
-            return crypto.createHash('md5').update(`${st.size}-${st.mtimeMs}`).digest('hex')
-          }
+          const currentEtag = () => etagForFile(fsPath)
           // If-Match：资源不存在或 ETag 不匹配 → 412（符合 RFC 7232 条件请求语义）
           if (req.headers['if-match']) {
             if (!existed) return send(res, 412, 'Precondition Failed')
@@ -152,8 +201,8 @@ const server = http.createServer((req, res) => {
             if (tag === '*' || tag === currentEtag()) return send(res, 412, 'Precondition Failed')
           }
           fs.writeFileSync(fsPath, body)
-          const st = fs.statSync(fsPath)
-          res.writeHead(201, { ETag: `"${crypto.createHash('md5').update(`${st.size}-${st.mtimeMs}`).digest('hex')}"` })
+          const newEtag = setFileEtag(fsPath, body)
+          res.writeHead(201, { ETag: `"${newEtag}"` })
           res.end()
           return
         }
@@ -165,6 +214,7 @@ const server = http.createServer((req, res) => {
         case 'DELETE': {
           if (!fs.existsSync(fsPath)) return send(res, 404, 'Not Found')
           fs.rmSync(fsPath, { recursive: true, force: true })
+          invalidateEtagTree(fsPath)
           return send(res, 204)
         }
         case 'MOVE': {
@@ -174,6 +224,7 @@ const server = http.createServer((req, res) => {
           if (!fs.existsSync(fsPath)) return send(res, 404, 'Not Found')
           fs.mkdirSync(path.dirname(destPath), { recursive: true })
           fs.renameSync(fsPath, destPath)
+          moveEtagTree(fsPath, destPath)
           return send(res, 201)
         }
         default:

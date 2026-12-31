@@ -1,3 +1,11 @@
+import {
+  bridgeHttpStatusForUpstream,
+  buildCloudPrompt,
+  mapUpstreamErrorShared,
+  normalizeBaseUrl,
+  sanitizeText,
+} from '../shared.mjs'
+export { normalizeBaseUrl, bridgeHttpStatusForUpstream, sanitizeText }
 /**
  * 云端视频异步代理桥接的纯逻辑：契约请求 → OpenAI 兼容 /videos 载荷，
  * 以及上游响应解析、错误脱敏、参考尺寸/秒数映射、MIME 魔数。
@@ -31,22 +39,6 @@ export const VIDEO_SIZES = Object.freeze({
 export const DEFAULT_VIDEO_SIZE = VIDEO_SIZES.landscape
 
 /** 归一化上游 base URL：仅 http(s)、无内嵌凭据/查询/片段、去尾斜杠；不合法返回 null */
-export function normalizeBaseUrl(raw) {
-  if (typeof raw !== 'string') return null
-  const trimmed = raw.trim()
-  if (!trimmed) return null
-  let u
-  try {
-    u = new URL(trimmed)
-  } catch {
-    return null
-  }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
-  if (u.username || u.password) return null
-  if (u.search || u.hash) return null
-  const pathname = u.pathname.replace(/\/+$/, '')
-  return `${u.origin}${pathname}`
-}
 
 /** 拼接 {base}/videos；base 已带 /videos 后缀时不重复拼接 */
 export function videosUrl(baseUrl) {
@@ -183,15 +175,7 @@ export function sizeForRequest(request, opts = {}) {
 
 /** 把契约里的风格 / 镜头提示词 / 负向词拼成上游 prompt（风格前缀规则与 ComfyUI / cloud-images 桥接一致） */
 export function buildPrompt(request) {
-  const project = request?.project && typeof request.project === 'object' ? request.project : {}
-  const shot = request?.shot && typeof request.shot === 'object' ? request.shot : {}
-  const style = typeof project.style === 'string' ? project.style.trim() : ''
-  const promptStr = typeof shot.prompt === 'string' ? shot.prompt.trim() : ''
-  const actionStr = typeof shot.action === 'string' ? shot.action.trim() : ''
-  const body = promptStr || actionStr
-  const withStyle = style && body && !body.startsWith(style) ? `${style}. ${body}` : body
-  const negative = typeof shot.negative === 'string' ? shot.negative.trim() : ''
-  return negative ? `${withStyle}\n\nNegative prompt: ${negative}` : withStyle
+  return buildCloudPrompt(request)
 }
 
 /** 校验生成契约请求；返回空串表示合法，否则为可直接回给前端的中文错误 */
@@ -339,30 +323,10 @@ export function extractUpstreamCost(json) {
 }
 
 /** 脱敏上游错误文本：去掉密钥原文、Bearer 头与常见 sk- 形态，压缩空白 */
-export function sanitizeText(value, secret = '') {
-  let s = String(value ?? '')
-  if (secret && secret.length >= 4) s = s.split(secret).join('***')
-  s = s.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer ***')
-  s = s.replace(/\bsk-[A-Za-z0-9_-]{6,}/g, 'sk-***')
-  return s.replace(/\s+/g, ' ').trim()
-}
 
 /** 把上游非 2xx 映射为可读中文错误（不泄漏密钥；截断到 300 字符） */
 export function mapUpstreamError(status, bodyText, apiKey = '') {
-  let detail = ''
-  try {
-    const parsed = JSON.parse(bodyText)
-    const raw = parsed?.error?.message ?? parsed?.message ?? parsed?.error ?? ''
-    detail = typeof raw === 'string' ? raw : JSON.stringify(raw)
-  } catch {
-    detail = String(bodyText || '')
-  }
-  detail = sanitizeText(detail, apiKey).slice(0, 300)
-  const code = Number(status)
-  const label = Number.isFinite(code) ? String(code) : String(status || '').slice(0, 20)
-  if (code === 401 || code === 403) return `上游视频接口鉴权失败（${label}），请检查 PF_CLOUD_VIDEO_API_KEY`
-  if (code === 429) return `上游视频接口限流（429），请稍后重试`
-  return `上游视频接口返回 ${label}${detail ? `：${detail}` : ''}`
+  return mapUpstreamErrorShared(status, bodyText, apiKey, '上游视频接口', 'PF_CLOUD_VIDEO_API_KEY')
 }
 
 /**
@@ -370,11 +334,6 @@ export function mapUpstreamError(status, bodyText, apiKey = '') {
  *   - 408 / 429 / 5xx → 502（可重试）
  *   - 其余 4xx → 400（不重试，避免重复提交计费/无效重试）
  */
-export function bridgeHttpStatusForUpstream(status) {
-  const code = Number(status)
-  if (code === 408 || code === 429 || code >= 500) return 502
-  return 400
-}
 
 /** 按魔数判断视频 MIME：webm / quicktime(ftyp qt) / mp4(ftyp 或常见 box)；未知回退 video/mp4 */
 export function mimeFromVideoBytes(value) {

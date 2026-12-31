@@ -2,12 +2,16 @@ import { useEffect } from 'react'
 import { setStatus, undoEvent } from '../lib/actions.ts'
 import { matchesAction } from '../lib/shortcuts.ts'
 import { useUI } from '../store.ts'
+import { openOverlayLayerCount } from '../lib/overlay-stack.ts'
 
 /** 全局快捷键分发：新建、导入、导出、批量移入回收站、撤销 */
 export function useGlobalShortcuts() {
   /* 快捷键 */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return
+      // PM-03：任一弹窗/抽屉/确认框或 store 弹窗打开时，背景列表快捷键（删除/撤销/切换弹窗/新建）全部不穿透
+      if (openOverlayLayerCount() > 0 || useUI.getState().dialog !== null) return
       const inField = ['INPUT', 'TEXTAREA', 'SELECT'].includes((e.target as HTMLElement)?.tagName)
       const binds = useUI.getState().shortcutBindings
       if (!inField && matchesAction(e, 'newPrompt', binds)) {

@@ -12,7 +12,7 @@
 
 import type { ProjectAsset, Shot } from './types.ts'
 import type { GenerationKind } from './generation.ts'
-import { getLang, translate } from './i18n.ts'
+import { getLang, translate, type Lang } from './i18n.ts'
 
 export type BatchScope = 'off' | 'missing' | 'all'
 
@@ -45,13 +45,16 @@ function want(scope: BatchScope, hasAsset: boolean): boolean {
   return scope === 'all' || !hasAsset
 }
 
-export function planGenerationBatch(shots: Shot[], assets: ProjectAsset[], opts: BatchOptions): BatchPlan {
+export function planGenerationBatch(
+  shots: Shot[],
+  assets: ProjectAsset[],
+  opts: BatchOptions,
+  lang: Lang = getLang(),
+): BatchPlan {
   const ordered = [...shots].sort((a, b) => a.order - b.order)
   const keyframes: BatchStep[] = []
   const clips: BatchStep[] = []
   const warnings: string[] = []
-
-  const lang = getLang()
   ordered.forEach((s, i) => {
     if (!s.prompt.trim() && !s.action.trim()) {
       warnings.push(translate(lang, 'labels.batch.warningNoPrompt', { index: i + 1 }))

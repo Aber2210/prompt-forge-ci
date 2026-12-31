@@ -18,6 +18,7 @@ import { promptHashOf, extractVariables } from './utils.ts'
 import { engine } from './search.ts'
 import { buildProjectFromLegacyPrompt } from './project.ts'
 import { TAG_COLORS } from './tagmanage.ts'
+import { publishPromptsChanged } from './prompts-broadcast.ts'
 
 export class PromptForgeDB extends Dexie {
   prompts!: Table<Prompt, string>
@@ -96,12 +97,26 @@ async function migrateLegacyVideoProjectsWith(
   projects: Table<VideoProject, string>,
   shots: Table<Shot, string>,
 ): Promise<{ projects: number; shots: number }> {
-  let createdProjects = 0
-  let createdShots = 0
+  const pending: { id: string; built: NonNullable<ReturnType<typeof buildProjectFromLegacyPrompt>> }[] = []
   for (const p of await prompts.toArray()) {
     const built = buildProjectFromLegacyPrompt(p)
-    if (!built) continue
-    if (await projects.where('legacyPromptId').equals(p.id).count()) continue
+    if (built) pending.push({ id: p.id, built })
+  }
+  if (!pending.length) return { projects: 0, shots: 0 }
+
+  // 分批 anyOf 一次预查已有 legacyPromptId，替代每个 prompt 一次 count() 的 N+1 查询（M-065）
+  const existing = new Set<string>()
+  for (let i = 0; i < pending.length; i += 500) {
+    const ids = pending.slice(i, i + 500).map((x) => x.id)
+    const rows = await projects.where('legacyPromptId').anyOf(ids).toArray()
+    for (const r of rows) if (typeof r.legacyPromptId === 'string') existing.add(r.legacyPromptId)
+  }
+
+  let createdProjects = 0
+  let createdShots = 0
+  for (const { id, built } of pending) {
+    if (existing.has(id)) continue
+    existing.add(id)
     await projects.put(built.project)
     if (built.shots.length) await shots.bulkPut(built.shots)
     createdProjects++
@@ -145,42 +160,109 @@ export async function migrateLegacyVideoProjects(): Promise<{ projects: number; 
  */
 type IndexOp = { op: 'put'; p: Prompt } | { op: 'drop'; id: string }
 
-function installIndexHooks(): void {
-  const pending = new WeakMap<Transaction, IndexOp[]>()
+/** 影响 MiniSearch 索引文档 toDoc 的字段（其余如 usageCount/lastUsedAt/rating/updatedAt 变化无需更新索引） */
+const INDEXED_PROMPT_FIELDS = new Set([
+  'title',
+  'description',
+  'content',
+  'type',
+  'messages',
+  'pipeline',
+  'tags',
+  'negative',
+  'notes',
+  'model',
+  'id',
+])
 
-  const bufferFor = (tx: Transaction): IndexOp[] => {
-    let ops = pending.get(tx)
-    if (!ops) {
-      ops = []
-      pending.set(tx, ops)
-      tx.on('complete', () => {
-        pending.delete(tx)
-        // 事务已提交，这里的数据一定已落库
-        for (const o of ops!) {
-          try {
-            if (o.op === 'put') engine.upsert(o.p)
-            else engine.remove(o.id)
-          } catch {
-            /* 索引异常不能反过来影响写入 */
-          }
-        }
-      })
-      tx.on('abort', () => {
-        pending.delete(tx)
-      })
-    }
-    return ops
+function indexFieldSig(p: Prompt): string {
+  return JSON.stringify([
+    p.title ?? '',
+    p.description ?? '',
+    p.content ?? '',
+    p.type ?? '',
+    p.messages ?? null,
+    p.tags ?? [],
+    p.negative ?? '',
+    p.notes ?? '',
+    p.model ?? '',
+    p.pipeline ?? null,
+  ])
+}
+
+/**
+ * 判断 updating 的 mods 是否真实改变了索引文本字段。
+ * 注意 Dexie getObjectDiff 对数组按引用比较（IDB 克隆后引用必变），会把内容未变的 tags/variables 也放进 mods，
+ * 因此先筛索引相关根键，再比对这些字段的值签名，避免数组引用噪声导致非索引更新也触发索引写入与 notify。
+ */
+function touchesIndexedField(mods: Record<string, unknown>, oldObj: Prompt): boolean {
+  const topOnly: Record<string, unknown> = {}
+  let count = 0
+  for (const [k, v] of Object.entries(mods)) {
+    const dot = k.indexOf('.')
+    const root = dot === -1 ? k : k.slice(0, dot)
+    if (!INDEXED_PROMPT_FIELDS.has(root)) continue
+    if (dot !== -1) return true // 索引字段的嵌套子路径（如 pipeline.*）保守视为索引变更
+    topOnly[root] = v
+    count++
+  }
+  if (!count) return false
+  return indexFieldSig(oldObj) !== indexFieldSig({ ...oldObj, ...topOnly })
+}
+
+function installIndexHooks(): void {
+  // 每个事务按 id 合并为最终索引状态（多次写同 id 只保留最终 op），complete 时一次性批量应用到索引（M-048）
+  const pending = new WeakMap<Transaction, Map<string, IndexOp>>()
+
+  const bufferFor = (tx: Transaction): Map<string, IndexOp> => {
+    const existing = pending.get(tx)
+    if (existing) return existing
+    const byId = new Map<string, IndexOp>()
+    pending.set(tx, byId)
+    tx.on('complete', () => {
+      pending.delete(tx)
+      const puts: Prompt[] = []
+      const drops: string[] = []
+      for (const o of byId.values()) {
+        if (o.op === 'put') puts.push(o.p)
+        else drops.push(o.id)
+      }
+      // 事务已提交，这里的数据一定已落库；整批一次 upsertMany/removeMany，避免万级 put 触发万次 applyPending/notify
+      try {
+        if (puts.length) engine.upsertMany(puts)
+      } catch {
+        /* 索引异常不能反过来影响写入 */
+      }
+      try {
+        if (drops.length) engine.removeMany(drops)
+      } catch {
+        /* 索引异常不能反过来影响写入 */
+      }
+      // 事务已提交才通知其它标签（DEV-13）：轻量失效信号由对端防抖回读，本标签忽略自身消息
+      if (puts.length || drops.length) publishPromptsChanged()
+    })
+    tx.on('abort', () => {
+      pending.delete(tx)
+    })
+    return byId
   }
 
-  db.prompts.hook('creating', (_key, obj, tx) => {
-    bufferFor(tx).push({ op: 'put', p: obj })
+  db.prompts.hook('creating', (key, obj, tx) => {
+    bufferFor(tx).set(String(key), { op: 'put', p: obj })
   })
-  // put 覆盖已有行时，mods 是「新旧差异」而不是完整对象；合并回原对象才是最终值
-  db.prompts.hook('updating', (mods, _key, obj, tx) => {
-    bufferFor(tx).push({ op: 'put', p: { ...obj, ...(mods as Partial<Prompt>) } })
+  // put 覆盖已有行时，mods 是「新旧差异」而不是完整对象；合并到缓冲的最新状态（无缓冲则合并回旧对象）才是最终值
+  db.prompts.hook('updating', (mods, key, obj, tx) => {
+    const patch = mods as Record<string, unknown>
+    if (!touchesIndexedField(patch, obj)) return
+    const k = String(key)
+    const buf = bufferFor(tx)
+    const prev = buf.get(k)
+    const base = prev && prev.op === 'put' ? prev.p : obj
+    buf.set(k, { op: 'put', p: { ...base, ...(patch as Partial<Prompt>) } })
   })
   db.prompts.hook('deleting', (key, _obj, tx) => {
-    bufferFor(tx).push({ op: 'drop', id: String(key) })
+    const k = String(key)
+    bufferFor(tx).set(k, { op: 'drop', id: k })
   })
 }
 
@@ -229,6 +311,7 @@ const SETTING_GUARDS: Record<string, SettingGuard> = {
   'webdav:config': (v) => v === null || isRecord(v),
   'webdav:lastSyncAt': isFiniteNum,
   'net:allowPrivate': (v) => typeof v === 'boolean',
+  'sources:autoSync': isRecord,
   // 冲突留档：数组元素至少要有字符串 id，否则 loadConflicts/resolveConflict 会按坏形状处理
   'sync:conflicts': (v) => Array.isArray(v) && v.every((x) => isRecord(x) && typeof x.id === 'string'),
   // 快捷键覆盖：动作名 → 和弦/和弦数组
@@ -242,10 +325,13 @@ const SETTING_GUARDS: Record<string, SettingGuard> = {
   'studio:llm-plan': isRecord,
 }
 
+const isRunPresetsValue: SettingGuard = (v) => Array.isArray(v) && v.every((x) => isRecord(x))
+
 export async function getSetting<T>(key: string, fallback: T): Promise<T> {
   const row = await db.settings.get(key)
   if (row === undefined) return fallback
-  const guard = SETTING_GUARDS[key]
+  // runPresets:<promptId> 为动态键无法穷举进 SETTING_GUARDS：统一要求对象数组，坏值自愈删除（DEV-18）
+  const guard = SETTING_GUARDS[key] ?? (key.startsWith('runPresets:') ? isRunPresetsValue : undefined)
   if (guard && !guard(row.value)) {
     await db.settings.delete(key).catch(() => {})
     return fallback
@@ -268,6 +354,8 @@ const SEED_GROUPS: { name: string; icon: string; color: string; children?: strin
 
 /** 内置示例统一标签：用户可据此识别与一键移除（见 actions.removeSamplePrompts） */
 export const SEED_TAG = '示例'
+/** 持久「已完成首次播种/用户已清空」标记：防止清空数据后重启自动重播示例（PM-10） */
+export const SEED_DONE_SETTING_KEY = 'onboarding:seeded'
 
 const SEED_PROMPTS: (Partial<Prompt> & { group?: string })[] = [
   {
@@ -339,50 +427,71 @@ let seedingPromise: Promise<boolean> | null = null
  * 幂等：并发调用（如 React StrictMode 的两次 effect）只会真正执行一次。
  * 返回本次是否真的写入了示例数据（库里已有数据时为 false）。
  */
-export function seedIfEmpty(): Promise<boolean> {
+export function seedIfEmpty(force = false): Promise<boolean> {
+  if (force) {
+    // 手动「载入示例数据」：排在任何正在执行的自动播种之后串行执行，幂等补缺失种子
+    const chained = seedingPromise ? seedingPromise.catch(() => false).then(() => doSeed(true)) : doSeed(true)
+    return chained
+  }
   if (!seedingPromise) {
-    seedingPromise = doSeed().finally(() => {
+    seedingPromise = doSeed(false).finally(() => {
       seedingPromise = null
     })
   }
   return seedingPromise
 }
 
-async function doSeed(): Promise<boolean> {
-  const count = await db.prompts.count()
-  if (count > 0) return false
+/**
+ * @param force false = 自动启动播种（仅在从未播种过且库为空时写，并写持久标记；清空数据后不再自动重播）；
+ *              true  = 用户显式点「载入示例数据」（忽略播种标记，按固定种子 id 只补齐缺失的示例，不重复已有种子、不改用户条目）。
+ */
+async function doSeed(force: boolean): Promise<boolean> {
+  if (!force) {
+    const done = await db.settings.get(SEED_DONE_SETTING_KEY)
+    if (done?.value === true) return false
+    const count = await db.prompts.count()
+    if (count > 0) {
+      await setSetting(SEED_DONE_SETTING_KEY, true)
+      return false
+    }
+  }
 
   const now = Date.now()
   const groupIds: Record<string, string> = {}
+  const existingGroups = await db.groups.toArray()
+  const existingGroupIds = new Set(existingGroups.map((g) => g.id))
+  const groupsToPut: Group[] = []
 
   for (const [i, g] of SEED_GROUPS.entries()) {
     const id = `grp_seed_${i}`
     groupIds[g.name] = id
-    await db.groups.put({
-      id,
-      name: g.name,
-      parentId: null,
-      color: g.color,
-      order: i,
-      createdAt: now,
-    })
+    if (!existingGroupIds.has(id)) {
+      groupsToPut.push({ id, name: g.name, parentId: null, color: g.color, order: i, createdAt: now, updatedAt: now })
+    }
     for (const [j, child] of (g.children ?? []).entries()) {
       const cid = `grp_seed_${i}_${j}`
       groupIds[child] = cid
-      await db.groups.put({
-        id: cid,
-        name: child,
-        parentId: id,
-        color: g.color,
-        order: j,
-        createdAt: now,
-      })
+      if (!existingGroupIds.has(cid)) {
+        groupsToPut.push({
+          id: cid,
+          name: child,
+          parentId: id,
+          color: g.color,
+          order: j,
+          createdAt: now,
+          updatedAt: now,
+        })
+      }
     }
   }
 
   const tagColorMap: Record<string, string> = {}
   const palette = TAG_COLORS
   let ti = 0
+  const allSeedIds = SEED_PROMPTS.map((_, i) => `pm_seed_${i}`)
+  const existingSeedRows = await db.prompts.bulkGet(allSeedIds)
+  const existingSeedIds = new Set(existingSeedRows.filter(Boolean).map((p) => p!.id))
+  const promptsToPut: Prompt[] = []
 
   for (const [i, p] of SEED_PROMPTS.entries()) {
     // 内置示例打标签：用户能一眼分辨哪些不是自己建的，也能一键移除
@@ -390,10 +499,12 @@ async function doSeed(): Promise<boolean> {
       if (!tagColorMap[t]) tagColorMap[t] = palette[ti++ % palette.length]
       return t
     })
+    const id = `pm_seed_${i}`
+    if (existingSeedIds.has(id)) continue
     const content = p.content ?? ''
     // 显式标注为 Prompt：让 TS 做完整性检查，而不是 as 断言绕过
-    const seeded: Prompt = {
-      id: `pm_seed_${i}`,
+    promptsToPut.push({
+      id,
       title: p.title ?? '未命名',
       content,
       type: p.type ?? 'text',
@@ -413,16 +524,31 @@ async function doSeed(): Promise<boolean> {
       contentHash: promptHashOf({ title: p.title ?? '', content, negative: p.negative, messages: p.messages }),
       createdAt: now - (SEED_PROMPTS.length - i) * 60000,
       updatedAt: now - (SEED_PROMPTS.length - i) * 60000,
-    }
-    await db.prompts.put(seeded)
+    })
   }
 
-  // id 用确定性前缀：否则每台设备的种子标签 id 都不同，首次同步就会各成一套
+  // 写入新分组、缺失示例提示词与缺失标签；已存在的同名标签不重复建行
+  const existingTags = await db.tags.toArray()
+  const existingTagNames = new Set(existingTags.map((t) => t.name))
+  const existingTagIds = new Set(existingTags.map((t) => t.id))
+  const tagsToPut: Tag[] = []
   let tk = 0
   for (const [name, color] of Object.entries(tagColorMap)) {
-    await db.tags.put({ id: `tag_seed_${tk++}`, name, color, createdAt: now, updatedAt: now })
+    let id = `tag_seed_${tk++}`
+    while (existingTagIds.has(id)) id = `tag_seed_${tk++}`
+    if (existingTagNames.has(name)) continue
+    existingTagNames.add(name)
+    existingTagIds.add(id)
+    tagsToPut.push({ id, name, color, createdAt: now, updatedAt: now })
   }
-  return true
+
+  await db.transaction('rw', [db.groups, db.prompts, db.tags, db.settings], async () => {
+    if (groupsToPut.length) await db.groups.bulkPut(groupsToPut)
+    if (promptsToPut.length) await db.prompts.bulkPut(promptsToPut)
+    if (tagsToPut.length) await db.tags.bulkPut(tagsToPut)
+    await db.settings.put({ key: SEED_DONE_SETTING_KEY, value: true })
+  })
+  return promptsToPut.length > 0
 }
 
 /* ---------------- 预设云端源 ---------------- */

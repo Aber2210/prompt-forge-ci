@@ -53,10 +53,7 @@ await b.send('Page.enable')
 await b.send('Page.navigate', { url: APP })
 
 // 等 seed 完成：冷启动下 IndexedDB seed 可能超过固定 sleep，轮询等待避免快照到「半成品数据」
-await waitForSeed(
-  ev,
-  `(async () => { const { db } = await import('/src/lib/db.ts'); return await db.prompts.count(); })()`,
-)
+await waitForSeed(ev, `const { db } = await import('/src/lib/db.ts'); return await db.prompts.count();`)
 
 console.log('数据固化层冒烟\n')
 

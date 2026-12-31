@@ -1,21 +1,22 @@
 import { useCallback, useEffect, useState } from 'react'
 import { AlertCircle, Cloud, CloudOff, Eraser, Loader2 } from 'lucide-react'
 import type { DavEntry, WebdavConfig } from '../lib/types.ts'
-import { cn, isPlainHttpUrl, relativeTime } from '../lib/utils.ts'
+import { cn, relativeTime } from '../lib/utils.ts'
 import {
   autoSyncOnStart,
   clearWebdavCredentials,
   getWebdavConfig,
   listBackups,
+  loadConflicts,
   restoreBackup,
   saveWebdavConfig,
   startAutoSync,
   syncNow,
-  testWebdav,
+  testWebdavDraft,
   UNSIGNED_RESTORE_CONFIRM,
   type SyncConflict,
 } from '../lib/sync.ts'
-import { DATA_FILE, WebdavError, exists } from '../lib/webdav.ts'
+import { DATA_FILE, WebdavError, exists, hasPlainHttpWebdavTransport } from '../lib/webdav.ts'
 import { resolveSyncConflict, saveNetAllowPrivate, type ConflictChoice } from '../lib/actions.ts'
 import { getSetting } from '../lib/db.ts'
 import { HAS_NATIVE_HTTP } from '../lib/http.ts'
@@ -55,7 +56,10 @@ export function WebdavPanel() {
   // 逐条改判：写库（keepLocal 不写）后从面板消失；同时清除留档，避免刷新后冲突角标复活
   const resolve = async (cf: SyncConflict, choice: ConflictChoice) => {
     await resolveSyncConflict(cf, choice)
-    setConflicts((cs) => cs.filter((x) => x.id !== cf.id))
+    // PM-16：以持久层留档为准回写列表（未执行写库的改判留档仍在），并同步顶栏 conflictCount 角标
+    const next = await loadConflicts()
+    setConflicts(next)
+    useUI.getState().setConflictCount(next.length)
     if (openConflict === cf.id) setOpenConflict(null)
   }
 
@@ -106,6 +110,19 @@ export function WebdavPanel() {
       await refreshRemote(c)
       void refreshBackups(c)
     })()
+    // PM-16：面板挂载即读 settings 中的落盘冲突留档（不只显示当次会话同步返回的 conflictItems），
+    // 重开面板不再误显示空列表，同时让顶栏角标与留档实际条数一致。
+    let alive = true
+    void loadConflicts()
+      .then((list) => {
+        if (!alive) return
+        setConflicts(list)
+        useUI.getState().setConflictCount(list.length)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
   }, [load, refreshRemote, refreshBackups])
 
   if (!cfg) return <div className="py-6 text-center text-[13px] text-fg-subtle">{t('common.loading')}</div>
@@ -124,7 +141,7 @@ export function WebdavPanel() {
   }
 
   // 非环回 http:// 明文传输：账号密码以 Basic Auth 明文过网，保存/测试前二次确认
-  const isPlainHttp = isPlainHttpUrl(cfg.url)
+  const isPlainHttp = hasPlainHttpWebdavTransport(cfg)
 
   const doSave = async () => {
     try {
@@ -151,13 +168,8 @@ export function WebdavPanel() {
     setTesting(true)
     setTestResult(null)
     try {
-      // 桌面安全凭据库路径：先保存把草稿里的新密码/请求头注册进 vault，再由 Rust 按主机注入
-      let c: WebdavConfig = cfg
-      if (HAS_SECRET_VAULT) {
-        c = await saveWebdavConfig(cfg)
-        setCfg(c)
-      }
-      const r = await testWebdav(c)
+      // 测试连接不持久化草稿配置、不删除已存 vault 凭据（新草稿凭据走临时 vault 引用测试后清理，F-30）
+      const r = await testWebdavDraft(cfg)
       setTestResult({ ok: true, msg: t('webdav.test.ok', { dir: r.dir, entries: r.entries }) })
     } catch (e) {
       setTestResult({ ok: false, msg: (e as Error).message })
@@ -205,7 +217,7 @@ export function WebdavPanel() {
     proceed()
   }
 
-  // 清除已保存的凭据（M-5：共享电脑 / 交接设备前的手动清理入口）
+  // 清除已保存的 WebDAV 密码、自定义请求头与同步口令（M-5：共享电脑 / 交接设备前的手动清理入口）
   const clearCreds = () => {
     confirm(t('webdav.confirm.clearCreds'), () => {
       void clearWebdavCredentials()

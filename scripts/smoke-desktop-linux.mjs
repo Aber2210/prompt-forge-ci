@@ -51,7 +51,10 @@ import { createChecker } from './_harness.mjs'
 const ROOT = path.resolve(import.meta.dirname, '..')
 const IS_LINUX = process.platform === 'linux'
 const BIN = path.resolve(ROOT, process.env.PF_DESKTOP_BIN || path.join('src-tauri', 'target', 'debug', 'prompt-forge'))
-const DATA_DIR = path.join(path.dirname(BIN), 'data')
+// PM-13/QA-07：非 Windows 统一平台标准数据目录（$XDG_DATA_HOME/com.promptforge.desktop）；
+// 注入测试专用 XDG_DATA_HOME 隔离目录，既验证生产路径规则又绝不触碰真实用户数据。
+const SMOKE_XDG_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-linux-xdg-'))
+const DATA_DIR = path.join(SMOKE_XDG_HOME, 'com.promptforge.desktop')
 const DRIVER_HOST = '127.0.0.1'
 const TOTAL_TIMEOUT_MS = Number(process.env.PF_DESKTOP_TIMEOUT_MS) || 180_000
 const DRIVER_START_TIMEOUT_MS = Number(process.env.PF_DRIVER_START_TIMEOUT_MS) || 20_000
@@ -575,6 +578,7 @@ async function main() {
     GDK_BACKEND: process.env.GDK_BACKEND || 'x11',
     WEBKIT_DISABLE_COMPOSITING_MODE: process.env.WEBKIT_DISABLE_COMPOSITING_MODE || '1',
     WEBKIT_DISABLE_DMABUF_RENDERER: process.env.WEBKIT_DISABLE_DMABUF_RENDERER || '1',
+    XDG_DATA_HOME: SMOKE_XDG_HOME,
   }
 
   // 测试数据目录 = 可执行文件同级 data/（portable_data_dir），启动前清空，避免上次运行残留

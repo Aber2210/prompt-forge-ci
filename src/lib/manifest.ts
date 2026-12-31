@@ -8,6 +8,7 @@
  */
 
 import type { ProjectAsset, Shot, VideoProject } from './types.ts'
+import { serializeCsvRows } from './exporters.ts'
 
 export interface ManifestAsset {
   /** 资产 id：导出包用它把 uri 重写为包内相对路径 */
@@ -131,11 +132,6 @@ export function buildProjectManifest(
 }
 
 /** CSV 公式注入防御：与导出器同口径 */
-function cell(v: unknown): string {
-  let s = v === null || v === undefined ? '' : String(v)
-  if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`
-  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s
-}
 
 const STATUS_LABEL: Record<Shot['status'], string> = {
   draft: '草稿',
@@ -177,7 +173,7 @@ export function manifestToCsv(m: ProjectManifest): string {
       .map((a) => a.uri)
       .join(' '),
   ])
-  return [head, ...rows].map((r) => r.map(cell).join(',')).join('\n')
+  return serializeCsvRows([head, ...rows])
 }
 
 export function manifestFileName(project: VideoProject, ext: string): string {

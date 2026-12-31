@@ -40,6 +40,7 @@ export function classifyImport(prev: Prompt | undefined, hash: string, title: st
     (r.description !== undefined && (r.description ?? '') !== (prev.description ?? '')) ||
     (r.model !== undefined && (r.model ?? '') !== (prev.model ?? '')) ||
     (r.params !== undefined && !canonicalEqual(r.params ?? {}, prev.params ?? {})) ||
+    (r.pipeline !== undefined && !canonicalEqual(r.pipeline ?? null, prev.pipeline ?? null)) ||
     (r.notes !== undefined && (r.notes ?? '') !== (prev.notes ?? '')) ||
     (r.rating !== undefined && (r.rating ?? 0) !== (prev.rating ?? 0)) ||
     (r.variables !== undefined && !canonicalEqual(r.variables ?? [], prev.variables ?? []))

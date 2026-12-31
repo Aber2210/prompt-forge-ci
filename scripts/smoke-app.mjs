@@ -6,10 +6,13 @@
  *
  * 用法：npm run smoke:app
  */
-import { launchBrowser, sleep, startVite, waitForSeed } from './_launch.mjs'
+import fs from 'node:fs'
+import path from 'node:path'
+import { getFreePort, launchBrowser, sleep, startVite, waitForSeed } from './_launch.mjs'
 
-const PORT = 5202
+const PORT = await getFreePort()
 const APP = `http://127.0.0.1:${PORT}/`
+const ROOT = path.resolve(import.meta.dirname, '..')
 
 let failed = 0
 const lines = []
@@ -23,7 +26,7 @@ function check(name, ok, detail = '') {
 const vite = await startVite({ port: PORT })
 
 const b = await launchBrowser({
-  debugPort: 9378,
+  debugPort: await getFreePort(),
   profile: 'pfapp',
   tries: 30,
   interval: 400,
@@ -78,6 +81,10 @@ const watchdog = setTimeout(() => {
 
 await b.send('Runtime.enable')
 await b.send('Page.enable')
+// 在页面脚本执行前预置「已看过新手引导」，避免引导 Modal 异步晚挂载挡住后续 Ctrl+N/点击（N94）
+await b.send('Page.addScriptToEvaluateOnNewDocument', {
+  source: `try { localStorage.setItem('pf:onboarded', '1') } catch {}`,
+})
 await b.send('Page.navigate', { url: APP })
 
 /** store 与 db 的当前快照 */
@@ -91,11 +98,10 @@ const snap = () =>
 
 // 等 seed 完成：首次冷启动下 Vite 按需编译 + IndexedDB seed 可能明显超过固定 sleep，
 // 轮询等待（最长 60s，仍为有界等待）避免偶发读到 0；正常机器上首次命中即返回。
-await waitForSeed(
-  ev,
-  `(async () => { const { useUI } = await import('/src/store.ts'); return useUI.getState().prompts.length; })()`,
-  { tries: 150, interval: 400 },
-)
+await waitForSeed(ev, `const { useUI } = await import('/src/store.ts'); return useUI.getState().prompts.length;`, {
+  tries: 150,
+  interval: 400,
+})
 
 console.log('\n列表数据流冒烟\n')
 
@@ -308,6 +314,14 @@ const useOpen = await ev(`
     return null;
   };
   const clickCard = () => {
+    // 卡片单击打开的是编辑器；「使用」面板（RunDialog，含「复制正文」按钮）由卡片上的「使用（填变量 / 复制正文）」按钮打开
+    const cards = [...document.querySelectorAll('[draggable="true"]')];
+    const card = cards[0];
+    const useBtn = card?.querySelector('button[title*="使用（填变量"]') || card?.querySelector('button[title*="使用"]');
+    if (useBtn) {
+      useBtn.click();
+      return true;
+    }
     const t = findTarget();
     if (!t) return false;
     t.card.dispatchEvent(
@@ -316,12 +330,14 @@ const useOpen = await ev(`
     return true;
   };
   const readState = () => {
-    const text = document.body.innerText;
-    const buttons = [...document.querySelectorAll('button')];
+    const dialog = document.querySelector('[role="dialog"]');
+    const text = dialog ? (dialog.innerText || '') : '';
+    const buttons = [...(dialog || document).querySelectorAll('button')];
     return {
       cards: document.querySelectorAll('[draggable="true"]').length,
+      // 两者都限定在当前打开的 dialog 内（避免 TopBar 恒有的「使用次数」造成恒真假判）
       hasCopy: buttons.some((b) => b.innerText.includes('复制正文')),
-      hasUse: text.includes('使用'),
+      hasUse: !!dialog && text.includes('使用'),
     };
   };
   const waitPanel = async (limitMs) => {
@@ -706,39 +722,40 @@ check(
   JSON.stringify(studioVersions),
 )
 
-/* 11. http scope 覆盖度：桌面端能不能真的发出这些请求，取决于这三条模式 */
-console.log('\n— http scope —')
-// capabilities/default.json 里配的模式；改这里必须同步改那边
-const SCOPE = ['*://*', 'http://*:*', 'https://*:*']
-const scopeHit = await ev(`
-  const pats = ${JSON.stringify(SCOPE)};
-  const urls = ${JSON.stringify([
-    'https://dav.jianguoyun.com/dav/PromptForge/',
-    'https://example.com/remote.php/dav/files/u/',
-    'http://192.168.1.10:8080/dav/',
-    'https://nas.example.com:5006/dav/',
-    'https://raw.githubusercontent.com/a/b/main/prompts.json',
-  ])};
-  // 插件用的是 urlpattern crate，与浏览器的 URLPattern 同属 WHATWG 规范。
-  // 但插件在 parse_url_pattern 里额外做了一步：把空的 search / hash / 以及为空或 / 的
-  // pathname 补成 *（否则 "https://a.com" 只匹配根路径）。这里照抄同样的一步。
-  const mk = (s) => {
-    const p = new URLPattern(s);
-    return new URLPattern({
-      protocol: p.protocol, username: p.username, password: p.password,
-      hostname: p.hostname, port: p.port,
-      pathname: (p.pathname === '' || p.pathname === '/') ? '*' : p.pathname,
-      search: p.search === '' ? '*' : p.search,
-      hash: p.hash === '' ? '*' : p.hash,
-    });
-  };
-  const out = {};
-  for (const u of urls) out[u] = pats.some((p) => { try { return mk(p).test(u) } catch { return false } });
-  return out;
-`)
-for (const [u, ok] of Object.entries(scopeHit)) {
-  check(`scope 覆盖 ${u}`, ok === true)
+/* 11. 桌面端网络能力边界：直接读真实 capabilities / Cargo.toml / main.rs（不再对已废弃全通配 URLPattern 假绿，M-019） */
+console.log('\n— 桌面端网络权限真实配置 —')
+const capDir = path.join(ROOT, 'src-tauri', 'capabilities')
+const capFiles = fs.readdirSync(capDir).filter((f) => f.endsWith('.json'))
+const capPerms = []
+for (const f of capFiles) {
+  const json = JSON.parse(fs.readFileSync(path.join(capDir, f), 'utf8'))
+  for (const perm of json.permissions ?? []) capPerms.push(typeof perm === 'string' ? perm : perm?.identifier)
 }
+const defaultCap = JSON.parse(fs.readFileSync(path.join(capDir, 'default.json'), 'utf8'))
+const cargoToml = fs.readFileSync(path.join(ROOT, 'src-tauri', 'Cargo.toml'), 'utf8')
+const mainRs = fs.readFileSync(path.join(ROOT, 'src-tauri', 'src', 'main.rs'), 'utf8')
+
+check(
+  'capabilities/default.json 可读且 windows 仅绑定 main 窗口',
+  Array.isArray(defaultCap.windows) && defaultCap.windows.includes('main') && capFiles.length >= 1,
+  JSON.stringify(defaultCap.windows),
+)
+check(
+  '权限清单不含通配 URL scope 或 tauri-plugin-http 权限（已移除全通配插件 http）',
+  capPerms.every((p) => typeof p === 'string' && !p.includes('*://') && !String(p).startsWith('http:')),
+  JSON.stringify(capPerms),
+)
+const hasHttpPluginDep = /^\s*tauri-plugin-http\s*=/m.test(cargoToml)
+check(
+  'Cargo.toml 未引入 tauri-plugin-http',
+  !hasHttpPluginDep,
+  hasHttpPluginDep ? '出现 tauri-plugin-http 依赖声明' : '无 tauri-plugin-http 依赖声明（仅注释说明不使用）',
+)
+check(
+  'main.rs 未启用 tauri_plugin_http 插件且注册自建 http_fetch::pf_fetch 命令',
+  !mainRs.includes('tauri_plugin_http::init') && /http_fetch::pf_fetch/.test(mainRs),
+  'pf_fetch registered & plugin http absent',
+)
 
 check('全程无 JS 异常', errors.length === 0, errors.slice(0, 2).join(' | '))
 

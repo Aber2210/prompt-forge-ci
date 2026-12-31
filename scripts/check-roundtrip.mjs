@@ -7,7 +7,8 @@
  * 用法：npm run check:roundtrip
  */
 import { toCsv, toMarkdown, toJsonBundle, CSV_COLUMNS } from '../src/lib/exporters.ts'
-import { parsePrompts, fromUnknown } from '../src/lib/importers.ts'
+import { parseSyncBundleDetailed } from '../src/lib/sync-parse.ts'
+import { parsePrompts } from '../src/lib/importers.ts'
 
 import { createChecker } from './_harness.mjs'
 
@@ -88,11 +89,24 @@ const groupName = () => ''
   check('MD updatedAt', r.updatedAt === 1700000100000, String(r.updatedAt))
 }
 
-/* ---------------- JSON 备份包往返 ---------------- */
+/* ---------------- JSON 备份包往返（走真实统一备份还原管线 parseSyncBundleDetailed，而非通用 fromUnknown） ---------------- */
 {
-  const bundleStr = toJsonBundle([FULL_PROMPT], [], [])
-  const bundle = JSON.parse(bundleStr)
-  const rows = fromUnknown(bundle.prompts)
+  const sourceRow = {
+    id: 'src_rt',
+    name: '往返测试源',
+    url: 'https://example.com/feed.json',
+    format: 'json',
+    kind: 'remote',
+    enabled: 1,
+    groupId: null,
+    itemCount: 3,
+    lastSyncAt: 1700000199000,
+    createdAt: 1700000000000,
+    updatedAt: 1700000100000,
+  }
+  const bundleStr = toJsonBundle([FULL_PROMPT], [], [sourceRow])
+  const { bundle } = parseSyncBundleDetailed(bundleStr)
+  const rows = bundle.prompts
   check('JSON 往返条数', rows.length === 1, String(rows.length))
   const r = rows[0]
   check('JSON title', r.title === '往返测试条目', r.title)
@@ -102,19 +116,23 @@ const groupName = () => ''
   check('JSON notes', r.notes === '备注内容', r.notes)
   check('JSON usageCount', r.usageCount === 42, String(r.usageCount))
   check('JSON status', r.status === 'active', r.status)
-  check('JSON pinned', r.pinned === true, String(r.pinned))
-  check('JSON favorite', r.favorite === true, String(r.favorite))
+  check('JSON pinned', r.pinned === 1, String(r.pinned))
+  check('JSON favorite', r.favorite === 1, String(r.favorite))
   check('JSON variables', r.variables?.[0]?.name === 'topic', JSON.stringify(r.variables?.[0]))
   check(
-    'JSON lastUsedAt 在 bundle 中',
-    bundle.prompts[0].lastUsedAt !== undefined,
-    String(bundle.prompts[0].lastUsedAt),
+    'JSON lastUsedAt 经统一还原管线保留精确数值',
+    typeof r.lastUsedAt === 'number' && r.lastUsedAt === 1700000200000,
+    String(r.lastUsedAt),
+  )
+  check(
+    'JSON sources.lastSyncAt 经统一还原管线保留（决定 isLocallyEdited 基线）',
+    bundle.sources[0]?.lastSyncAt === 1700000199000,
+    String(bundle.sources[0]?.lastSyncAt),
   )
 }
 
 /* ---------------- 备份包统一解析管线（严格校验，与 WebDAV 恢复同一入口） ---------------- */
 {
-  const { parseSyncBundleDetailed, parseSyncBundle } = await import('../src/lib/sync-parse.ts')
   const { classifyImport } = await import('../src/lib/importdecision.ts')
   const { contentHashOf } = await import('../src/lib/utils.ts')
 
@@ -171,14 +189,14 @@ const groupName = () => ''
 
   let threw = false
   try {
-    parseSyncBundle(JSON.stringify({ format: 'prompt-forge', prompts: 'bad' }))
+    parseSyncBundleDetailed(JSON.stringify({ format: 'prompt-forge', prompts: 'bad' }))
   } catch {
     threw = true
   }
   check('统一管线拒绝畸形 prompts', threw)
   let threw2 = false
   try {
-    parseSyncBundle(JSON.stringify({ format: 'prompt-forge', prompts: [{ title: '缺 id', content: 'c' }] }))
+    parseSyncBundleDetailed(JSON.stringify({ format: 'prompt-forge', prompts: [{ title: '缺 id', content: 'c' }] }))
   } catch {
     threw2 = true
   }
@@ -326,8 +344,9 @@ const groupName = () => ''
   check('MD chat role 正确', mdRows[0]?.messages?.[1]?.role === 'user', mdRows[0]?.messages?.[1]?.role)
 
   // JSON bundle 往返
-  const bundle = JSON.parse(toJsonBundle([CHAT_PROMPT], [], []))
-  const jsonRows = fromUnknown(bundle.prompts)
+  const { bundle: chatBundle } = parseSyncBundleDetailed(toJsonBundle([CHAT_PROMPT], [], []))
+  const jsonRows = chatBundle.prompts
+  check('JSON chat 经统一管线还原 type=chat', jsonRows[0]?.type === 'chat', String(jsonRows[0]?.type))
   check('JSON chat 消息数', jsonRows[0]?.messages?.length === 3, String(jsonRows[0]?.messages?.length))
   check(
     'JSON chat content',

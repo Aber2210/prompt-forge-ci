@@ -58,6 +58,36 @@ export function PromptList({ items, groups, sources, terms, onOpen, onEdit }: Pr
   // Shift 范围选择的锚点是「最近一次点击的行」，不是「第一个已选中项」——后者在
   // 多轮选择后锚点漂移，选区会跳到莫名其妙的位置
   const anchorRef = useRef<number | null>(null)
+  const itemsRef = useRef(items)
+  itemsRef.current = items
+  const onOpenRef = useRef(onOpen)
+  onOpenRef.current = onOpen
+  const confirmRef = useRef(confirm)
+  confirmRef.current = confirm
+
+  // 稳定引用回调：配合 PromptCard React.memo，滚动时传给卡片的回调引用不变
+  const askConfirm = useCallback((msg: string, onOk: () => void) => confirmRef.current(msg, onOk), [])
+  const handleCardClick = useCallback((e: React.MouseEvent, p: Prompt, rowIdx: number) => {
+    setFocusIdx(rowIdx)
+    const st = useUI.getState()
+    if (e.metaKey || e.ctrlKey) {
+      anchorRef.current = rowIdx
+      st.toggleSelected(p.id)
+      return
+    }
+    if (e.shiftKey && anchorRef.current != null) {
+      const anchor = anchorRef.current
+      const [a, b] = anchor < rowIdx ? [anchor, rowIdx] : [rowIdx, anchor]
+      st.setSelected(new Set(itemsRef.current.slice(a, b + 1).map((x) => x.id)))
+      return
+    }
+    anchorRef.current = rowIdx
+    if (st.selectMode) {
+      st.toggleSelected(p.id)
+      return
+    }
+    onOpenRef.current(p.id)
+  }, [])
   const [focusIdx, setFocusIdx] = useState<number | null>(null)
 
   const groupName = useMemo(() => {
@@ -140,13 +170,8 @@ export function PromptList({ items, groups, sources, terms, onOpen, onEdit }: Pr
         toast(t('list.movedToTrash', { count: ids.length }))
       }
     },
-    [items, focusIdx, columns, virtualizer, onOpen, toggleSelected, setSelected, selected, toast, t],
+    [items, focusIdx, columns, rowHeight, virtualizer, ref, onOpen, toggleSelected, setSelected, selected, toast, t],
   )
-
-  // 复用 utils.highlight（先在原文上匹配、再分段转义）。
-  // 旧实现「先 escapeHtml 再替换」会让查询词命中实体内部（搜 amp/lt/quot 时
-  // 把 &amp; 撕成 &<mark>amp</mark>;），utils 里的修复版有断言守着，别再复制旧版。
-  const hl = (text: string) => highlight(text, terms)
 
   return (
     <>
@@ -176,237 +201,23 @@ export function PromptList({ items, groups, sources, terms, onOpen, onEdit }: Pr
                   gap,
                 }}
               >
-                {slice.map((p) => {
-                  const isSel = selected.has(p.id)
-                  const rowIdx = indexById.get(p.id) ?? 0
-                  const isFocus = focusIdx !== null && focusIdx === rowIdx
-                  const meta = TYPE_MAP[p.type] ?? TYPE_MAP.text
-                  return (
-                    <div
-                      key={p.id}
-                      onClick={(e) => {
-                        const idx = rowIdx
-                        setFocusIdx(idx)
-                        if (e.metaKey || e.ctrlKey) {
-                          anchorRef.current = idx
-                          toggleSelected(p.id)
-                          return
-                        }
-                        if (e.shiftKey && anchorRef.current != null) {
-                          const anchor = anchorRef.current
-                          const [a, b] = anchor < idx ? [anchor, idx] : [idx, anchor]
-                          setSelected(new Set(items.slice(a, b + 1).map((x) => x.id)))
-                          return
-                        }
-                        anchorRef.current = idx
-                        // 批量选择模式：点行即切换选中，不再打开编辑器
-                        if (selectMode) {
-                          toggleSelected(p.id)
-                          return
-                        }
-                        onOpen(p.id)
-                      }}
-                      onDragStart={(e) => {
-                        const ids = selected.has(p.id) ? [...selected] : [p.id]
-                        e.dataTransfer.setData(DND_MIME, serializeDragPayload(ids))
-                        e.dataTransfer.effectAllowed = 'move'
-                      }}
-                      onDragEnd={(e) => {
-                        e.dataTransfer.clearData(DND_MIME)
-                      }}
-                      draggable
-                      className={cn(
-                        'group/card relative flex cursor-pointer flex-col overflow-hidden rounded-xl border bg-surface transition-all',
-                        isSel
-                          ? 'border-accent ring-1 ring-accent'
-                          : 'border-border hover:border-fg-subtle hover:shadow-md',
-                        isFocus && !isSel && 'ring-2 ring-accent/50',
-                        layout === 'compact' ? 'flex-row items-center gap-2 px-3 py-0' : 'p-3',
-                      )}
-                    >
-                      {layout !== 'compact' && (
-                        <div className="absolute left-0 top-0 h-full w-[3px]" style={{ background: meta.color }} />
-                      )}
-
-                      {layout === 'compact' ? (
-                        <>
-                          <Checkbox
-                            checked={isSel}
-                            onChange={() => toggleSelected(p.id)}
-                            className={cn(
-                              !isSel && !selectMode && 'invisible group-hover/card:visible focus-within:visible',
-                            )}
-                          />
-                          <span
-                            className="h-1.5 w-1.5 shrink-0 rounded-full"
-                            style={{ background: meta.color }}
-                            title={promptTypeLabel(p.type)}
-                          />
-                          <span
-                            className="min-w-0 flex-1 truncate text-[13px] font-medium"
-                            dangerouslySetInnerHTML={{ __html: hl(p.title) }}
-                          />
-                          {p.sourceId && (
-                            <span className="hidden shrink-0 text-[11px] text-fg-subtle md:inline">
-                              {sourceName.get(p.sourceId) ?? t('ui.source')}
-                            </span>
-                          )}
-                          <span className="hidden shrink-0 text-[11px] text-fg-subtle lg:inline">
-                            {groupName.get(p.groupId ?? '') ?? t('ui.ungrouped')}
-                          </span>
-                          <span className="shrink-0 text-[11px] tabular-nums text-fg-subtle">
-                            {relativeTime(p.updatedAt)}
-                          </span>
-                          <CompactActions p={p} toast={toast} confirm={confirm} />
-                        </>
-                      ) : (
-                        <>
-                          <div className="flex items-start gap-2">
-                            <Checkbox
-                              checked={isSel}
-                              onChange={() => toggleSelected(p.id)}
-                              className={cn(
-                                'mt-0.5',
-                                !isSel && !selectMode && 'invisible group-hover/card:visible focus-within:visible',
-                              )}
-                            />
-                            <div
-                              className="min-w-0 flex-1 text-[13.5px] font-semibold leading-snug"
-                              dangerouslySetInnerHTML={{ __html: hl(p.title) }}
-                            />
-                            {p.pinned ? <Pin size={13} className="shrink-0 text-accent" /> : null}
-                            <button
-                              aria-label={p.favorite ? t('ui.unfavorite') : t('ui.favorite')}
-                              title={p.favorite ? t('ui.unfavorite') : t('ui.favorite')}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                void toggleFlag(p.id, 'favorite')
-                              }}
-                              className={cn(
-                                'shrink-0 transition-opacity',
-                                p.favorite
-                                  ? 'text-warn'
-                                  : 'text-fg-subtle invisible group-hover/card:visible focus-within:visible hover:text-warn',
-                              )}
-                            >
-                              <Star size={14} fill={p.favorite ? 'currentColor' : 'none'} />
-                            </button>
-                          </div>
-
-                          <div className="mt-1 flex items-center gap-1.5 text-[10.5px] text-fg-subtle">
-                            <span
-                              className="rounded px-1 py-px font-medium"
-                              style={{ background: `${meta.color}22`, color: meta.color }}
-                            >
-                              {promptTypeLabel(p.type)}
-                            </span>
-                            {p.type === 'chat' && (
-                              <span title={t('list.multiTurnTitle')}>
-                                <MessageSquare size={11} />
-                              </span>
-                            )}
-                            {p.type === 'structured' && (
-                              <span title={t('list.structuredTitle')}>
-                                <Braces size={11} />
-                              </span>
-                            )}
-                            {p.variables?.length ? (
-                              <span>{t('list.varsSuffix', { count: p.variables.length })}</span>
-                            ) : null}
-                            {p.usageCount > 0 && (
-                              <span>{t('list.usedSuffix', { count: formatCount(p.usageCount) })}</span>
-                            )}
-                            {ratingText(p.rating) && <span className="text-warn">{ratingText(p.rating)}</span>}
-                          </div>
-
-                          {layout === 'card' ? (
-                            <div
-                              className="mt-2 line-clamp-3 flex-1 text-[12px] leading-relaxed text-fg-muted"
-                              dangerouslySetInnerHTML={{ __html: hl(previewText(p, 220)) }}
-                            />
-                          ) : (
-                            <div
-                              className="mt-2 line-clamp-2 flex-1 text-[12px] leading-relaxed text-fg-muted"
-                              dangerouslySetInnerHTML={{ __html: hl(previewText(p, 320)) }}
-                            />
-                          )}
-
-                          <div className="mt-2 flex items-center gap-1 overflow-hidden">
-                            {p.tags.slice(0, 3).map((t) => (
-                              <span
-                                key={t}
-                                className="shrink-0 rounded bg-surface-3 px-1.5 py-0.5 text-[10.5px] text-fg-muted"
-                              >
-                                {t}
-                              </span>
-                            ))}
-                            {p.tags.length > 3 && (
-                              <span className="text-[10.5px] text-fg-subtle">+{p.tags.length - 3}</span>
-                            )}
-                            <span className="ml-auto shrink-0 text-[10.5px] text-fg-subtle">
-                              {relativeTime(p.updatedAt)}
-                            </span>
-                          </div>
-
-                          <div className="mt-1.5 flex items-center gap-1 text-[10.5px] text-fg-subtle">
-                            <span className="truncate">
-                              {p.sourceId ? sourceName.get(p.sourceId) : t('list.local')}
-                            </span>
-                            <span>·</span>
-                            <span className="truncate">{groupName.get(p.groupId ?? '') ?? t('ui.ungrouped')}</span>
-                            <div className="ml-auto flex items-center gap-0.5 invisible transition-opacity group-hover/card:visible focus-within:visible">
-                              <IconAction title={t('ui.edit')} onClick={() => onEdit(p.id)}>
-                                <Pencil size={13} />
-                              </IconAction>
-                              <IconAction
-                                title={t('list.copyPromptTitle')}
-                                onClick={async () => {
-                                  const ok = await copyText(promptCopyText(p))
-                                  if (ok) {
-                                    void recordUsage(p.id)
-                                    toast(t('list.copiedToClipboard'))
-                                  } else {
-                                    toast(t('ui.copyFailed'), 'error')
-                                  }
-                                }}
-                              >
-                                <Copy size={13} />
-                              </IconAction>
-                              <IconAction title={t('list.useTitle')} onClick={() => useUI.getState().setRunPrompt(p)}>
-                                <FlaskConical size={13} />
-                              </IconAction>
-                              <IconAction title={t('ui.pin')} onClick={() => void toggleFlag(p.id, 'pinned')}>
-                                <Pin size={13} />
-                              </IconAction>
-                              <IconAction
-                                title={p.status === 'active' ? t('ui.archive') : t('list.unarchive')}
-                                onClick={() => void setStatus([p.id], p.status === 'active' ? 'archived' : 'active')}
-                              >
-                                {p.status === 'active' ? <Archive size={13} /> : <ArchiveRestore size={13} />}
-                              </IconAction>
-                              <IconAction title={t('ui.duplicate')} onClick={() => void duplicatePrompt(p.id)}>
-                                <Copy size={13} />
-                              </IconAction>
-                              <IconAction
-                                title={p.status === 'trashed' ? t('ui.deleteForever') : t('ui.moveToTrash')}
-                                onClick={() => {
-                                  // 彻底删除不可恢复（连版本历史一起删），必须二次确认——
-                                  // 原来悬浮按钮一键即删，鼠标划过就可能误触
-                                  if (p.status === 'trashed')
-                                    confirm(t('ui.deleteForeverConfirm'), () => void deleteForever([p.id]))
-                                  else void setStatus([p.id], 'trashed')
-                                }}
-                                danger
-                              >
-                                <Trash2 size={13} />
-                              </IconAction>
-                            </div>
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  )
-                })}
+                {slice.map((p) => (
+                  <PromptCard
+                    key={p.id}
+                    p={p}
+                    layout={layout}
+                    terms={terms}
+                    isSel={selected.has(p.id)}
+                    rowIdx={indexById.get(p.id) ?? 0}
+                    isFocus={focusIdx !== null && focusIdx === (indexById.get(p.id) ?? 0)}
+                    selectMode={selectMode}
+                    groupName={groupName}
+                    sourceName={sourceName}
+                    onCardClick={handleCardClick}
+                    onEdit={onEdit}
+                    askConfirm={askConfirm}
+                  />
+                ))}
               </div>
             )
           })}
@@ -504,3 +315,225 @@ function CompactActions({
     </div>
   )
 }
+interface PromptCardProps {
+  p: Prompt
+  layout: 'card' | 'list' | 'compact'
+  terms: string[]
+  isSel: boolean
+  rowIdx: number
+  isFocus: boolean
+  selectMode: boolean
+  groupName: Map<string, string>
+  sourceName: Map<string, string>
+  onCardClick: (e: React.MouseEvent, p: Prompt, rowIdx: number) => void
+  onEdit: (id: string) => void
+  askConfirm: (msg: string, onOk: () => void) => void
+}
+
+/**
+ * 单条虚拟卡片（React.memo）：props 全为原始值或稳定引用，滚动导致 PromptList 重渲染时，
+ * 仍在视口内的卡片浅比较全等直接跳过，只挂载新进入视口的少数卡片（PM-28 万级滚动优化）。
+ */
+const PromptCard = React.memo(function PromptCard({
+  p,
+  layout,
+  terms,
+  isSel,
+  rowIdx,
+  isFocus,
+  selectMode,
+  groupName,
+  sourceName,
+  onCardClick,
+  onEdit,
+  askConfirm,
+}: PromptCardProps) {
+  const { t } = useI18n()
+  const hl = (text: string) => highlight(text, terms)
+  const meta = TYPE_MAP[p.type] ?? TYPE_MAP.text
+  return (
+    <div
+      key={p.id}
+      onClick={(e) => onCardClick(e, p, rowIdx)}
+      onDragStart={(e) => {
+        const curSel = useUI.getState().selected
+        const ids = curSel.has(p.id) ? [...curSel] : [p.id]
+        e.dataTransfer.setData(DND_MIME, serializeDragPayload(ids))
+        e.dataTransfer.effectAllowed = 'move'
+      }}
+      onDragEnd={(e) => {
+        e.dataTransfer.clearData(DND_MIME)
+      }}
+      draggable
+      className={cn(
+        'group/card relative flex cursor-pointer flex-col overflow-hidden rounded-xl border bg-surface transition-all',
+        isSel ? 'border-accent ring-1 ring-accent' : 'border-border hover:border-fg-subtle hover:shadow-md',
+        isFocus && !isSel && 'ring-2 ring-accent/50',
+        layout === 'compact' ? 'flex-row items-center gap-2 px-3 py-0' : 'p-3',
+      )}
+    >
+      {layout !== 'compact' && (
+        <div className="absolute left-0 top-0 h-full w-[3px]" style={{ background: meta.color }} />
+      )}
+
+      {layout === 'compact' ? (
+        <>
+          <Checkbox
+            checked={isSel}
+            onChange={() => useUI.getState().toggleSelected(p.id)}
+            className={cn(!isSel && !selectMode && 'invisible group-hover/card:visible focus-within:visible')}
+          />
+          <span
+            className="h-1.5 w-1.5 shrink-0 rounded-full"
+            style={{ background: meta.color }}
+            title={promptTypeLabel(p.type)}
+          />
+          <span
+            className="min-w-0 flex-1 truncate text-[13px] font-medium"
+            dangerouslySetInnerHTML={{ __html: hl(p.title) }}
+          />
+          {p.sourceId && (
+            <span className="hidden shrink-0 text-[11px] text-fg-subtle md:inline">
+              {sourceName.get(p.sourceId) ?? t('ui.source')}
+            </span>
+          )}
+          <span className="hidden shrink-0 text-[11px] text-fg-subtle lg:inline">
+            {groupName.get(p.groupId ?? '') ?? t('ui.ungrouped')}
+          </span>
+          <span className="shrink-0 text-[11px] tabular-nums text-fg-subtle">{relativeTime(p.updatedAt)}</span>
+          <CompactActions p={p} toast={useUI.getState().toast} confirm={askConfirm} />
+        </>
+      ) : (
+        <>
+          <div className="flex items-start gap-2">
+            <Checkbox
+              checked={isSel}
+              onChange={() => useUI.getState().toggleSelected(p.id)}
+              className={cn(
+                'mt-0.5',
+                !isSel && !selectMode && 'invisible group-hover/card:visible focus-within:visible',
+              )}
+            />
+            <div
+              className="min-w-0 flex-1 text-[13.5px] font-semibold leading-snug"
+              dangerouslySetInnerHTML={{ __html: hl(p.title) }}
+            />
+            {p.pinned ? <Pin size={13} className="shrink-0 text-accent" /> : null}
+            <button
+              aria-label={p.favorite ? t('ui.unfavorite') : t('ui.favorite')}
+              title={p.favorite ? t('ui.unfavorite') : t('ui.favorite')}
+              onClick={(e) => {
+                e.stopPropagation()
+                void toggleFlag(p.id, 'favorite')
+              }}
+              className={cn(
+                'shrink-0 transition-opacity',
+                p.favorite
+                  ? 'text-warn'
+                  : 'text-fg-subtle invisible group-hover/card:visible focus-within:visible hover:text-warn',
+              )}
+            >
+              <Star size={14} fill={p.favorite ? 'currentColor' : 'none'} />
+            </button>
+          </div>
+
+          <div className="mt-1 flex items-center gap-1.5 text-[10.5px] text-fg-subtle">
+            <span
+              className="rounded px-1 py-px font-medium"
+              style={{ background: `${meta.color}22`, color: meta.color }}
+            >
+              {promptTypeLabel(p.type)}
+            </span>
+            {p.type === 'chat' && (
+              <span title={t('list.multiTurnTitle')}>
+                <MessageSquare size={11} />
+              </span>
+            )}
+            {p.type === 'structured' && (
+              <span title={t('list.structuredTitle')}>
+                <Braces size={11} />
+              </span>
+            )}
+            {p.variables?.length ? <span>{t('list.varsSuffix', { count: p.variables.length })}</span> : null}
+            {p.usageCount > 0 && <span>{t('list.usedSuffix', { count: formatCount(p.usageCount) })}</span>}
+            {ratingText(p.rating) && <span className="text-warn">{ratingText(p.rating)}</span>}
+          </div>
+
+          {layout === 'card' ? (
+            <div
+              className="mt-2 line-clamp-3 flex-1 text-[12px] leading-relaxed text-fg-muted"
+              dangerouslySetInnerHTML={{ __html: hl(previewText(p, 220)) }}
+            />
+          ) : (
+            <div
+              className="mt-2 line-clamp-2 flex-1 text-[12px] leading-relaxed text-fg-muted"
+              dangerouslySetInnerHTML={{ __html: hl(previewText(p, 320)) }}
+            />
+          )}
+
+          <div className="mt-2 flex items-center gap-1 overflow-hidden">
+            {p.tags.slice(0, 3).map((t) => (
+              <span key={t} className="shrink-0 rounded bg-surface-3 px-1.5 py-0.5 text-[10.5px] text-fg-muted">
+                {t}
+              </span>
+            ))}
+            {p.tags.length > 3 && <span className="text-[10.5px] text-fg-subtle">+{p.tags.length - 3}</span>}
+            <span className="ml-auto shrink-0 text-[10.5px] text-fg-subtle">{relativeTime(p.updatedAt)}</span>
+          </div>
+
+          <div className="mt-1.5 flex items-center gap-1 text-[10.5px] text-fg-subtle">
+            <span className="truncate">{p.sourceId ? sourceName.get(p.sourceId) : t('list.local')}</span>
+            <span>·</span>
+            <span className="truncate">{groupName.get(p.groupId ?? '') ?? t('ui.ungrouped')}</span>
+            <div className="ml-auto flex items-center gap-0.5 invisible transition-opacity group-hover/card:visible focus-within:visible">
+              <IconAction title={t('ui.edit')} onClick={() => onEdit(p.id)}>
+                <Pencil size={13} />
+              </IconAction>
+              <IconAction
+                title={t('list.copyPromptTitle')}
+                onClick={async () => {
+                  const ok = await copyText(promptCopyText(p))
+                  if (ok) {
+                    void recordUsage(p.id)
+                    useUI.getState().toast(t('list.copiedToClipboard'))
+                  } else {
+                    useUI.getState().toast(t('ui.copyFailed'), 'error')
+                  }
+                }}
+              >
+                <Copy size={13} />
+              </IconAction>
+              <IconAction title={t('list.useTitle')} onClick={() => useUI.getState().setRunPrompt(p)}>
+                <FlaskConical size={13} />
+              </IconAction>
+              <IconAction title={t('ui.pin')} onClick={() => void toggleFlag(p.id, 'pinned')}>
+                <Pin size={13} />
+              </IconAction>
+              <IconAction
+                title={p.status === 'active' ? t('ui.archive') : t('list.unarchive')}
+                onClick={() => void setStatus([p.id], p.status === 'active' ? 'archived' : 'active')}
+              >
+                {p.status === 'active' ? <Archive size={13} /> : <ArchiveRestore size={13} />}
+              </IconAction>
+              <IconAction title={t('ui.duplicate')} onClick={() => void duplicatePrompt(p.id)}>
+                <Copy size={13} />
+              </IconAction>
+              <IconAction
+                title={p.status === 'trashed' ? t('ui.deleteForever') : t('ui.moveToTrash')}
+                onClick={() => {
+                  // 彻底删除不可恢复（连版本历史一起删），必须二次确认——
+                  // 原来悬浮按钮一键即删，鼠标划过就可能误触
+                  if (p.status === 'trashed') askConfirm(t('ui.deleteForeverConfirm'), () => void deleteForever([p.id]))
+                  else void setStatus([p.id], 'trashed')
+                }}
+                danger
+              >
+                <Trash2 size={13} />
+              </IconAction>
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  )
+})

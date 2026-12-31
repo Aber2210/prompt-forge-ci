@@ -8,20 +8,29 @@
  * 5. 设备 B：删除一条 → 同步；设备 A：再同步 → 该条应被删除（验证墓碑传播）
  * 6. 代理模式：起一个「不返回 CORS 头」的服务 + 本地代理，验证浏览器经代理仍能同步
  *
- * 用法：node scripts/smoke-webdav.mjs（自起 Vite dev server 5197 + mock-webdav / 本地代理，无需另开终端）
+ * 用法：node scripts/smoke-webdav.mjs（自起 Vite dev server + mock-webdav A/B / 本地代理，全部动态空闲端口，无需另开终端）
  */
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 
-import { launchBrowser, sleep, startVite, waitForSeed } from './_launch.mjs'
+import { getFreePort, launchBrowser, sleep, startVite, waitForSeed } from './_launch.mjs'
 
-const PORT = 5197
+/** QA-14：全部端口动态分配且互不重复（Vite / WebDAV A / WebDAV B / 本地代理 / CDP A / CDP B） */
+async function allocUniquePorts(n) {
+  const set = new Set()
+  for (let guard = 0; set.size < n && guard < 200; guard++) set.add(await getFreePort())
+  if (set.size !== n) throw new Error(`无法分配 ${n} 个互不重复的空闲端口`)
+  return [...set]
+}
+
+const [PORT, DAV_A_PORT, DAV_B_PORT, PROXY_PORT, CDP_A_PORT, CDP_B_PORT] = await allocUniquePorts(6)
 const APP = `http://127.0.0.1:${PORT}/`
-const WEBDAV_A = 'http://127.0.0.1:8899/dav/'
-const WEBDAV_B = 'http://127.0.0.1:8900/dav/'
-const PROXY = 'http://127.0.0.1:8787'
+const WEBDAV_A = `http://127.0.0.1:${DAV_A_PORT}/dav/`
+const WEBDAV_B = `http://127.0.0.1:${DAV_B_PORT}/dav/`
+const PROXY = `http://127.0.0.1:${PROXY_PORT}`
 const NODE = process.execPath
 
 /**
@@ -29,11 +38,13 @@ const NODE = process.execPath
  * 若放在项目内会触发 Vite 的文件监听 → HMR full-reload → CDP 会话失效
  * （表现为 "Inspected target navigated or closed"）。
  */
-const TMP = path.join(os.tmpdir(), 'pf-webdav-smoke')
+// 每次运行独立随机 TMP，绝不删改其他并发/残留实例的数据目录
+const TMP = path.join(os.tmpdir(), `pf-webdav-smoke-${process.pid}-${Date.now().toString(36)}`)
 const ROOT_A = path.join(TMP, 'a')
 const ROOT_B = path.join(TMP, 'b')
 
 const kids = []
+let viteServer = null
 const results = []
 let failed = 0
 
@@ -44,10 +55,19 @@ function cleanup() {
   cleaned = true
   for (const k of kids) {
     try {
-      k.kill()
+      if (process.platform === 'win32' && k.pid) {
+        spawnSync('taskkill', ['/pid', String(k.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+      } else {
+        k.kill('SIGKILL')
+      }
     } catch {
       /* noop */
     }
+  }
+  try {
+    fs.rmSync(TMP, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 })
+  } catch {
+    /* noop */
   }
 }
 process.on('exit', cleanup)
@@ -73,27 +93,49 @@ function start(cmd, args, opts = {}) {
   return p
 }
 
-/** 端口已在监听则返回 true（用于复用上一次残留的测试服务，避免 EADDRINUSE） */
-async function portOpen(port) {
-  try {
-    const c = new AbortController()
-    const t = setTimeout(() => c.abort(), 800)
-    await fetch(`http://127.0.0.1:${port}/`, { signal: c.signal })
-    clearTimeout(t)
-    return true
-  } catch {
-    return false
-  }
+function isTcpPortFree(port) {
+  return new Promise((resolve) => {
+    const srv = net.createServer()
+    srv.once('error', () => resolve(false))
+    srv.listen(port, '127.0.0.1', () => srv.close(() => resolve(true)))
+  })
 }
 
-async function startOnce(name, args, env, port) {
-  if (port && (await portOpen(port))) {
-    console.log(`  ${name} 已在 ${port} 运行，复用`)
-    return null
+/**
+ * QA-14：严格自起受控子服务——启动前端口必须空闲（绝不复用已有 200/401 服务），
+ * 启动后必须确认本次子进程仍存活且能收到该端口 HTTP 响应才算就绪；子进程提前退出立即报错带 stderr。
+ */
+async function startManaged(name, args, env, port, probePath = '/dav/') {
+  if (!(await isTcpPortFree(port))) {
+    throw new Error(
+      `${name} 端口 ${port} 已被其它进程占用，拒绝复用脏服务（端口由 getFreePort 分配，若冲突直接失败退出）`,
+    )
   }
   const p = start(NODE, args, { env: { ...process.env, ...env }, cwd: process.cwd() })
-  await sleep(1200)
-  return p
+  let exited = false
+  let stderrTail = ''
+  p.stderr?.on('data', (d) => {
+    stderrTail = (stderrTail + String(d)).slice(-2000)
+  })
+  p.stdout?.on('data', () => {})
+  p.once('exit', () => {
+    exited = true
+  })
+  const deadline = Date.now() + 25_000
+  while (Date.now() < deadline) {
+    if (exited || p.exitCode !== null || p.signalCode !== null) {
+      throw new Error(`${name} 子进程提前退出（端口 ${port}）：${stderrTail.slice(-400)}`)
+    }
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}${probePath}`, { signal: AbortSignal.timeout(1500) })
+      // 任何合法 HTTP 状态码（含代理根路径 400/404）均说明端口上有 HTTP 服务应答；再结合子进程存活确认归属本次子进程
+      if (res.status >= 100 && res.status < 600 && !exited && p.exitCode === null) return p
+    } catch {
+      /* retry */
+    }
+    if (!exited) await sleep(150)
+  }
+  throw new Error(`${name} 在端口 ${port} 25s 内未就绪：${stderrTail.slice(-400)}`)
 }
 
 /* ---------------- CDP ---------------- */
@@ -102,7 +144,8 @@ async function launch(port, tag) {
   const b = await launchBrowser({
     debugPort: port,
     profile: `pfwd-${tag}`,
-    tries: 25,
+    // M-105：冷启动/CDP 就绪轮询预算放宽到 150×400ms ≈ 60s，与本脚本 Vite 60s 就绪预算一致，避免慢负载下抖动超时
+    tries: 150,
     interval: 400,
     timeoutMessage: `CDP ${port} 无法连接`,
     evFallbackValue: true,
@@ -121,11 +164,16 @@ async function launch(port, tag) {
 console.log('\n启动 WebDAV 测试服务器…')
 fs.rmSync(ROOT_A, { recursive: true, force: true })
 fs.mkdirSync(ROOT_A, { recursive: true })
-await startOnce('mock-webdav', ['scripts/mock-webdav.mjs'], { PORT: '8899', ROOT: ROOT_A }, 8899)
-await sleep(1000)
+await startManaged(
+  'mock-webdav',
+  ['scripts/mock-webdav.mjs'],
+  { PORT: String(DAV_A_PORT), ROOT: ROOT_A },
+  DAV_A_PORT,
+  '/dav/',
+)
 // 自起 Vite dev server（独立端口，CI / 本地均无需外部先启动）；进程退出时由 _launch 自动收掉。
 // 慢机 / 冷启动 Vite 可能 >30s 才就绪，放宽到 120 次轮询（约 60s）。
-await startVite({ port: PORT, tries: 120 })
+viteServer = await startVite({ port: PORT, tries: 120 })
 
 const cfgA = `{
   url: '${WEBDAV_A}', remoteDir: 'PromptForge', username: 'test', password: 'test',
@@ -133,7 +181,7 @@ const cfgA = `{
 }`
 
 console.log('启动设备 A…')
-const A = await launch(9333, 'a')
+const A = await launch(CDP_A_PORT, 'a')
 try {
   // 冷启动（CI 无缓存）时首启 seed 可能慢于固定等待，先等种子数据落库再断言「6 条」
   await waitForSeed(A.ev, `const { db } = await import('/src/lib/db.ts'); return await db.prompts.count();`, {
@@ -175,7 +223,7 @@ try {
 
   /* 3. 设备 B 全新 profile 拉取 */
   console.log('启动设备 B…')
-  const B = await launch(9334, 'b')
+  const B = await launch(CDP_B_PORT, 'b')
   try {
     const cfgB = cfgA
     await B.ev(`
@@ -234,15 +282,21 @@ try {
     console.log('测试本地代理模式…')
     fs.rmSync(ROOT_B, { recursive: true, force: true })
     fs.mkdirSync(ROOT_B, { recursive: true })
-    await startOnce(
+    await startManaged(
       'mock-webdav(no-cors)',
       ['scripts/mock-webdav.mjs'],
-      { PORT: '8900', ROOT: ROOT_B, NO_CORS: '1' },
-      8900,
+      { PORT: String(DAV_B_PORT), ROOT: ROOT_B, NO_CORS: '1' },
+      DAV_B_PORT,
+      '/dav/',
     )
     // 测试场景就是转发到环回 mock-webdav，需显式放行私网/环回（生产默认拒绝）
-    await startOnce('webdav-proxy', ['scripts/webdav-proxy.mjs'], { PORT: '8787', ALLOW_PRIVATE: '1' }, 8787)
-    await sleep(1500)
+    await startManaged(
+      'webdav-proxy',
+      ['scripts/webdav-proxy.mjs'],
+      { PORT: String(PROXY_PORT), ALLOW_PRIVATE: '1' },
+      PROXY_PORT,
+      '/',
+    )
 
     const r6 = await A.ev(`
       const s = await import('/src/lib/sync.ts');
@@ -269,17 +323,22 @@ try {
 
     check('设备 B 无 JS 异常', B.errors.length === 0, B.errors.slice(0, 2).join(' | '))
   } finally {
-    B.close()
+    await B.close()
   }
 
   check('设备 A 无 JS 异常', A.errors.length === 0, A.errors.slice(0, 2).join(' | '))
 } finally {
-  A.close()
+  await A.close()
 }
 
 console.log('\n==== 汇总 ====')
 console.log(results.join('\n'))
 console.log(failed === 0 ? '\n全部通过 ✓' : `\n${failed} 项失败 ✗`)
 
+try {
+  viteServer?.stop()
+} catch {
+  /* noop */
+}
 cleanup()
 process.exit(failed === 0 ? 0 : 1)

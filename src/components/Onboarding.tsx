@@ -1,12 +1,12 @@
 import { useMemo, useState } from 'react'
-import { Search, Command, CloudUpload, ChevronRight, ChevronLeft } from 'lucide-react'
+import { Search, Command, CloudUpload, ChevronRight, ChevronLeft, Download } from 'lucide-react'
 import { Button, Modal } from './ui.tsx'
 import { cn } from '../lib/utils.ts'
 import { useI18n } from '../hooks/useI18n.ts'
 import type { TFunction } from '../lib/i18n.ts'
 
 /**
- * 新手引导：首次进入的 3 步浮层（搜索语法 / Ctrl K / 同步入口）。
+ * 新手引导：首次进入的 4 步浮层（搜索语法 / Ctrl K / 导入与变量使用 / 同步入口）。
  *
  * 只在第一次启动出现（localStorage 标记），跳过或走完都记为已读；
  * 想再看可从命令面板「新手引导」再次打开（actions 里挂了入口）。
@@ -80,6 +80,19 @@ function buildSteps(t: TFunction): Step[] {
             <li>{t('onboarding.step2.li3')}</li>
           </ul>
           <p>{t('onboarding.step2.p4')}</p>
+        </div>
+      ),
+    },
+    {
+      icon: <Download size={18} />,
+      title: t('onboarding.stepImport.title'),
+      body: (
+        <div className="space-y-2 text-[12.5px] leading-relaxed text-fg-muted">
+          <p>{t('onboarding.stepImport.p1')}</p>
+          <p>
+            {t('onboarding.stepImport.p2')} <code className={codeCls}>{'{{topic}}'}</code>
+          </p>
+          <p>{t('onboarding.stepImport.p3')}</p>
         </div>
       ),
     },

@@ -15,6 +15,9 @@ import {
   nextParamKey,
 } from '../src/lib/editorlogic.ts'
 import { extractVariables } from '../src/lib/utils.ts'
+import { spawnSync } from 'node:child_process'
+import path from 'node:path'
+import { createRequire } from 'node:module'
 
 import { createChecker } from './_harness.mjs'
 
@@ -304,4 +307,28 @@ console.log('\n编辑器纯逻辑断言\n')
 }
 
 /* ---------------- 汇总 ---------------- */
+/* ---------------- 真实组件挂载验证（不满足于只测纯函数 flushPolicy，M-018） ---------------- */
+try {
+  const ROOT = path.resolve(import.meta.dirname, '..')
+  // 用 createRequire 向上解析 vitest 包（兼容无本地 node_modules 的复评副本目录与 hoisted 布局）
+  const req = createRequire(path.join(ROOT, 'package.json'))
+  const vitestBin = path.join(path.dirname(req.resolve('vitest/package.json')), 'vitest.mjs')
+  const r = spawnSync(process.execPath, [vitestBin, 'run', 'tests/editor-mount-flush.test.tsx'], {
+    cwd: ROOT,
+    encoding: 'utf8',
+    timeout: 120_000,
+    maxBuffer: 16 * 1024 * 1024,
+  })
+  const out = `${r.stdout || ''}\n${r.stderr || ''}`.replace(/\x1b\[[0-9;]*m/g, '')
+  const m = /Tests\s+(\d+) passed/.exec(out)
+  const passedCount = m ? Number(m[1]) : 0
+  check(
+    'PromptEditor 挂载组件：防抖自动落库、Ctrl+S 与在途写期间卸载排空落库到 IndexedDB',
+    r.status === 0 && passedCount >= 3,
+    r.status === 0 ? `vitest passed=${passedCount}` : out.split('\n').slice(-14).join(' | '),
+  )
+} catch (e) {
+  check('PromptEditor 挂载断言执行未抛异常', false, String(e))
+}
+
 summary()

@@ -1,11 +1,14 @@
 /**
  * 未用导出 / 生产不可达检查（自动纳入 npm run check）。
  *
- * 规则（使用 TypeScript Compiler API 解析 AST，不再对整份文本做正则匹配，避免注释/字符串误计）：
+ * 规则（TypeScript Program + TypeChecker 符号级解析，消除同名遮蔽与桶转发盲点）：
  * 1. 从生产入口 `src/main.tsx` 建立静态/动态 import 可达图；`src` 下不可达的代码模块判为「生产不可达模块」。
- * 2. 对可达模块中的运行时导出（function / const / let / var / class / enum），统计在可达模块中的真实标识符引用
- *    （排除声明名、属性访问名、字符串/注释）。
- * 3. 若可达源码内零引用，但被 `scripts/` 测试脚本引用 → 判为「仅测试引用导出」；两处都没有 → 判为「零引用导出」。
+ * 2. 对可达模块中的运行时导出（function / const / let / var / class / enum），用 TypeChecker 解析符号身份并沿
+ *    import/export 别名链（checker.getAliasedSymbol）归一到原始声明符号统计引用（M-074）：
+ *    - 不同文件中的同名私有函数不再互相掩盖（如 merge.ts 私有 dedupeTags 不再掩盖 tagmanage.ts 导出 dedupeTags）；
+ *    - 纯桶文件 import/export 说明符（`export { x } from ...`、`import { x } from ...`）不算生产使用，
+ *      只有真实代码位置的标识符引用（调用、值使用、JSX、简写属性等）才计入 prodRefs。
+ * 3. 若可达源码内零引用，但被 `scripts/` 脚本引用 → 判为「仅测试引用导出」；两处都没有 → 判为「零引用导出」。
  *    仅类型导出（interface / type）不检查——它们常被推导类型引用。
  */
 import { readdir, readFile } from 'node:fs/promises'
@@ -33,30 +36,31 @@ async function walk(dir, out = [], ext = CODE_EXT) {
 }
 
 const allSrcFiles = (await walk(SRC)).filter((f) => !f.endsWith('.d.ts'))
-const srcSet = new Set(allSrcFiles)
+const keyOf = (p) => path.resolve(p).replace(/\\/g, '/').toLowerCase()
+const srcSet = new Set(allSrcFiles.map(keyOf))
 
-const textCache = new Map()
-async function readText(f) {
-  if (!textCache.has(f)) textCache.set(f, await readFile(f, 'utf8'))
-  return textCache.get(f)
+const program = ts.createProgram({
+  rootNames: allSrcFiles,
+  options: {
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    allowImportingTsExtensions: true,
+    jsx: ts.JsxEmit.ReactJSX,
+    resolveJsonModule: true,
+    noEmit: true,
+    skipLibCheck: true,
+  },
+})
+const checker = program.getTypeChecker()
+const sfByKey = new Map()
+for (const sf of program.getSourceFiles()) {
+  if (sf.isDeclarationFile) continue
+  sfByKey.set(keyOf(sf.fileName), sf)
 }
 
-const astCache = new Map()
-async function parse(f) {
-  if (!astCache.has(f)) {
-    const text = await readText(f)
-    astCache.set(
-      f,
-      ts.createSourceFile(
-        f,
-        text,
-        ts.ScriptTarget.Latest,
-        true,
-        f.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS,
-      ),
-    )
-  }
-  return astCache.get(f)
+function sfFor(f) {
+  return sfByKey.get(keyOf(f))
 }
 
 /** 解析相对模块说明符到 src 下的真实 .ts/.tsx 文件 */
@@ -73,12 +77,12 @@ function resolveModule(fromFile, spec) {
     path.join(base, 'index.tsx'),
   ]
   for (const c of candidates) {
-    if (srcSet.has(c) && existsSync(c) && statSync(c).isFile()) return c
+    if (srcSet.has(keyOf(c)) && existsSync(c) && statSync(c).isFile()) return c
   }
   return null
 }
 
-/** 收集一个文件里的模块依赖（import / export from / 动态 import()） */
+/** 收集一个文件里的模块依赖（import / export from / 动态 import() / Worker URL） */
 function collectImports(sf) {
   const specs = []
   const visit = (node) => {
@@ -105,7 +109,6 @@ function collectImports(sf) {
       node.arguments[0].arguments.length > 0 &&
       ts.isStringLiteralLike(node.arguments[0].arguments[0])
     ) {
-      // new Worker(new URL('./import-worker.ts', import.meta.url), ...) 也是生产可达入口
       specs.push(node.arguments[0].arguments[0].text)
     }
     ts.forEachChild(node, visit)
@@ -115,29 +118,34 @@ function collectImports(sf) {
 }
 
 /* ---------- 1. 从 main.tsx 建立可达图 ---------- */
-const reachable = new Set()
-const queue = [ENTRY]
+const entryFile = allSrcFiles.find((f) => keyOf(f) === keyOf(ENTRY)) ?? ENTRY
+const reachableKeys = new Set()
+const queue = [entryFile]
 while (queue.length) {
   const f = queue.shift()
-  if (reachable.has(f) || !srcSet.has(f)) continue
-  reachable.add(f)
-  const sf = await parse(f)
+  const k = keyOf(f)
+  if (reachableKeys.has(k) || !srcSet.has(k)) continue
+  reachableKeys.add(k)
+  const sf = sfFor(f)
+  if (!sf) continue
   for (const spec of collectImports(sf)) {
     const target = resolveModule(f, spec)
-    if (target && !reachable.has(target)) queue.push(target)
+    if (target && !reachableKeys.has(keyOf(target))) queue.push(target)
   }
 }
 
-const unreachable = allSrcFiles.filter((f) => !reachable.has(f))
+const reachableFiles = allSrcFiles.filter((f) => reachableKeys.has(keyOf(f)))
+const unreachable = allSrcFiles.filter((f) => !reachableKeys.has(keyOf(f)))
 
-/* ---------- 2. 收集运行时导出声明名 ---------- */
+/* ---------- 2. 符号级导出与真实引用统计 ---------- */
 const hasExport = (node) =>
   Array.isArray(node.modifiers) && node.modifiers.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)
 
-function exportedRuntimeNames(sf) {
+function exportedRuntimeNameNodes(sf) {
   const out = []
   for (const st of sf.statements) {
-    if (!hasExport(st)) continue
+    if (!hasExport(st) || ts.isExportDeclaration(st)) continue
+    if (st.modifiers?.some((m) => m.kind === ts.SyntaxKind.DefaultKeyword)) continue // 默认导出经 import default/lazy 消费，非命名导出
     if (ts.isFunctionDeclaration(st) && st.name) out.push(st.name)
     else if (ts.isClassDeclaration(st) && st.name) out.push(st.name)
     else if (ts.isEnumDeclaration(st) && st.name) out.push(st.name)
@@ -150,39 +158,64 @@ function exportedRuntimeNames(sf) {
   return out
 }
 
-/** 文件内所有「真实标识符引用」计数（排除声明名与属性名） */
-function countReferences(sf, exportedNameNodes) {
-  const counts = new Map()
-  const skip = (node) => {
-    const p = node.parent
-    if (!p) return false
-    // obj.name / a?.name 中的 name 不是变量引用
-    if (ts.isPropertyAccessExpression(p) && p.name === node) return true
-    if (ts.isPropertyAssignment(p) && p.name === node) return true
-    if ((ts.isPropertySignature(p) || ts.isPropertyDeclaration(p) || ts.isMethodSignature(p)) && p.name === node)
-      return true
-    return false
+const canonicalSymbol = (sym) => {
+  let s = sym
+  if (s && s.flags & ts.SymbolFlags.Alias) {
+    try {
+      s = checker.getAliasedSymbol(s)
+    } catch {
+      /* 保留原符号 */
+    }
   }
+  return s
+}
+
+const isPlumbingIdentifier = (node) => {
+  const p = node.parent
+  if (!p) return false
+  if (
+    ts.isImportSpecifier(p) ||
+    ts.isImportClause(p) ||
+    ts.isNamespaceImport(p) ||
+    ts.isExportSpecifier(p) ||
+    ts.isExportAssignment(p)
+  ) {
+    return true
+  }
+  // 声明位置（局部变量/参数/函数声明名等）不是引用
+  if (
+    (ts.isVariableDeclaration(p) ||
+      ts.isParameter(p) ||
+      ts.isFunctionDeclaration(p) ||
+      ts.isClassDeclaration(p) ||
+      ts.isEnumDeclaration(p) ||
+      ts.isBindingElement(p)) &&
+    p.name === node
+  ) {
+    return true
+  }
+  // 属性访问 `ns.foo` / `m.foo` 的 foo 由 TypeChecker 解析到模块导出符号，必须计入（不能跳过 PropertyAccessExpression）
+  if (ts.isPropertyAssignment(p) && p.name === node) return true
+  if ((ts.isPropertySignature(p) || ts.isPropertyDeclaration(p)) && p.name === node) return true
+  return false
+}
+
+const refCountBySymbol = new Map()
+for (const f of reachableFiles) {
+  const sf = sfFor(f)
+  if (!sf) continue
   const visit = (node) => {
-    if (ts.isIdentifier(node) && !exportedNameNodes.has(node) && !skip(node)) {
-      counts.set(node.text, (counts.get(node.text) ?? 0) + 1)
+    if (ts.isIdentifier(node) && !isPlumbingIdentifier(node)) {
+      // 简写属性 `{ foo }` 的 getSymbolAtLocation 返回对象属性符号，须用 getShorthandAssignmentValueSymbol 取底层变量符号
+      const rawSym = ts.isShorthandPropertyAssignment(node.parent)
+        ? checker.getShorthandAssignmentValueSymbol(node.parent)
+        : checker.getSymbolAtLocation(node)
+      const sym = canonicalSymbol(rawSym)
+      if (sym) refCountBySymbol.set(sym, (refCountBySymbol.get(sym) ?? 0) + 1)
     }
     ts.forEachChild(node, visit)
   }
   visit(sf)
-  return counts
-}
-
-const allRefs = new Map() // name -> Map<file, count> (reachable files)
-for (const f of reachable) {
-  const sf = await parse(f)
-  const exportedNodes = new Set()
-  for (const id of exportedRuntimeNames(sf)) exportedNodes.add(id)
-  const counts = countReferences(sf, exportedNodes)
-  for (const [name, n] of counts) {
-    if (!allRefs.has(name)) allRefs.set(name, new Map())
-    allRefs.get(name).set(f, n)
-  }
 }
 
 /* ---------- 3. 测试脚本引用（仅用于区分「仅测试引用」与「零引用」） ---------- */
@@ -193,19 +226,19 @@ const dead = []
 const testOnly = []
 const checkedExports = { count: 0 }
 
-for (const f of reachable) {
-  const sf = await parse(f)
-  const exported = exportedRuntimeNames(sf)
-  if (!exported.length) continue
+for (const f of reachableFiles) {
+  const sf = sfFor(f)
+  if (!sf) continue
+  const exported = exportedRuntimeNameNodes(sf)
   for (const nameNode of exported) {
-    const name = nameNode.text
     checkedExports.count++
-    // 声明名本身已在 countReferences 中排除；同文件内其他引用与其它可达文件引用都算生产使用
-    let prodRefs = 0
-    for (const n of (allRefs.get(name) ?? new Map()).values()) prodRefs += n
+    const sym = canonicalSymbol(checker.getSymbolAtLocation(nameNode))
+    const prodRefs = sym ? (refCountBySymbol.get(sym) ?? 0) : 0
+    // 自身声明处的标识符不计入（父节点为 VariableDeclaration/FunctionDeclaration 已被 isPlumbingIdentifier 排除）
     if (prodRefs > 0) continue
     const line = sf.getLineAndCharacterOfPosition(nameNode.getStart(sf)).line + 1
-    const word = new RegExp(`(?<![\\w$])${name.replace(/\$/g, '\\$')}(?![\\w$])`)
+    const name = nameNode.text
+    const word = new RegExp(`(?<![\\w$])${name.replace(/\\$/g, '\\\\$')}(?![\\w$])`)
     const usedByScripts = scriptTexts.some((t) => word.test(t))
     const rel = path.relative(ROOT, f).replace(/\\/g, '/')
     if (usedByScripts) testOnly.push(`${rel}:${line}  ${name}`)
@@ -225,9 +258,9 @@ if (unreachable.length || testOnly.length || dead.length) {
       `发现 ${total} 项未用/不可达（不可达模块 ${unreachable.length}、仅测试引用 ${testOnly.length}、零引用 ${dead.length}）`,
   })
 } else {
-  check(`生产可达模块 ${reachable.size} 个、运行时导出 ${checkedExports.count} 个全部有生产引用`, true)
+  check(`生产可达模块 ${reachableFiles.length} 个、运行时导出 ${checkedExports.count} 个全部有生产引用`, true)
   summary({
     render: () =>
-      `未用导出检查通过（AST）：可达模块 ${reachable.size}/${allSrcFiles.length}，运行时导出 ${checkedExports.count} 个`,
+      `未用导出检查通过（符号级）：可达模块 ${reachableFiles.length}/${allSrcFiles.length}，运行时导出 ${checkedExports.count} 个`,
   })
 }

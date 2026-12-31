@@ -9,10 +9,12 @@
  * 用法：node scripts/smoke-db.mjs
  */
 import http from 'node:http'
-import { launchBrowser, sleep, startVite } from './_launch.mjs'
+import { getFreePort, launchBrowser, sleep, startVite, waitForSeed } from './_launch.mjs'
 
-const PORT = 5203
-const STUB_PORT = 5210
+// M-020：端口全部改为系统分配的空闲端口，避免多实例并发/残留占用 5203/5210/9370 冲突
+const PORT = await getFreePort()
+const STUB_PORT = await getFreePort()
+const CDP_PORT = await getFreePort()
 const APP = `http://127.0.0.1:${PORT}/`
 
 let failed = 0
@@ -127,20 +129,13 @@ const stub = http.createServer((req, res) => {
   res.end(JSON.stringify({ ok: false, error: 'not found' }))
 })
 await new Promise((r) => stub.listen(STUB_PORT, '127.0.0.1', r))
-process.on('exit', () => {
-  try {
-    stub.close()
-  } catch {
-    /* noop */
-  }
-})
 
 /* ---------- 起 dev server ---------- */
 const vite = await startVite({ port: PORT })
 
 /* ---------- 起无头 Edge ---------- */
 const b = await launchBrowser({
-  debugPort: 9370,
+  debugPort: CDP_PORT,
   profile: 'pfdb',
   tries: 30,
   interval: 400,
@@ -158,10 +153,62 @@ const b = await launchBrowser({
 })
 const { ev } = b
 
+// M-020：统一幂等清理（关闭浏览器临时 profile、停止 Vite、关闭 stub）+ 异常/信号/看门狗兜底，杜绝中途 ev 抛错残留子进程
+const WATCHDOG_MS = Number(process.env.PF_SMOKE_DB_TIMEOUT_MS) || 300_000
+let cleaned = false
+const cleanup = () => {
+  if (cleaned) return
+  cleaned = true
+  try {
+    void b.close()
+  } catch {
+    /* noop */
+  }
+  try {
+    vite.stop()
+  } catch {
+    /* noop */
+  }
+  try {
+    stub.close()
+  } catch {
+    /* noop */
+  }
+}
+process.on('exit', cleanup)
+process.on('SIGINT', () => {
+  cleanup()
+  process.exit(130)
+})
+process.on('SIGTERM', () => {
+  cleanup()
+  process.exit(143)
+})
+process.on('uncaughtException', (e) => {
+  console.error('smoke:db 未捕获异常：', e)
+  cleanup()
+  process.exit(1)
+})
+process.on('unhandledRejection', (e) => {
+  console.error('smoke:db 未处理拒绝：', e)
+  cleanup()
+  process.exit(1)
+})
+const watchdog = setTimeout(() => {
+  console.error(`smoke:db 超过看门狗时限（${WATCHDOG_MS}ms），强制清理退出`)
+  cleanup()
+  process.exit(1)
+}, WATCHDOG_MS)
+
 await b.send('Runtime.enable')
 await b.send('Page.enable')
 await b.send('Page.navigate', { url: APP })
-await sleep(7000)
+// M-020：固定 sleep(7000) 改为条件轮询（页面渲染完成且 #root 有子节点即继续；下方另有 seed 条件循环）
+await waitForSeed(
+  ev,
+  "return document.readyState !== 'loading' && (document.getElementById('root')?.children.length ?? 0) > 0",
+  { tries: 80, interval: 250, ok: (v) => v === true },
+)
 
 console.log('\n数据层回归断言\n')
 
@@ -212,7 +259,7 @@ r = await ev(`${DB} ${ACT}
   const ps = await db.prompts.where('id').anyOf(${JSON.stringify(deepIds.map((_, i) => 'pm_d_' + i))}).toArray();
   return {
     left: left.map((g) => g.id),
-    tomb: toms.map((t) => t.id),
+    tomb: toms.map((t) => t.entityId ?? t.id),
     stillInGroup: ps.filter((p) => p.groupId !== null).map((p) => p.id),
   };
 `)
@@ -279,7 +326,7 @@ r = await ev(`${DB}
     sourceId: null, variables: [], status: 'trashed', favorite: 0, pinned: 0, usageCount: 0,
     contentHash: 'hn', createdAt: now, updatedAt: now });
   const stat = await M.runMaintenance(true);
-  const toms = (await db.tombstones.toArray()).map((t) => t.id);
+  const toms = (await db.tombstones.toArray()).map((t) => t.entityId ?? t.id);
   const vers = await db.versions.where('promptId').equals('pm_v').toArray();
   const trOld = await db.prompts.get('pm_tr_old');
   const trNew = await db.prompts.get('pm_tr_new');
@@ -359,7 +406,10 @@ console.log('\n— 维护面板 UI —')
 r = await ev(`
   const { useUI } = await import('/src/store.ts');
   useUI.getState().setDialog('settings', 'safety');
-  await new Promise((r) => setTimeout(r, 1200));
+  // M-020：轮询等「存储维护」渲染出来（上限 8s）替代固定 sleep 1200ms
+  for (let i = 0; i < 40 && !document.body.innerText.includes('存储维护'); i++) {
+    await new Promise((r) => setTimeout(r, 200));
+  }
   const text = document.body.innerText;
   return { hasSection: text.includes('存储维护'), hasClean: text.includes('立即清理'), hasRetention: text.includes('回收站保留') };
 `)
@@ -372,7 +422,10 @@ r = await ev(`
   const b = btns.find((x) => x.innerText.includes('立即清理'));
   if (!b) return { clicked: false };
   b.click();
-  await new Promise((r) => setTimeout(r, 2500));
+  // M-020：轮询等「清理完成：...」提示出现（上限 15s）替代固定 sleep 2500ms
+  for (let i = 0; i < 75 && !/清理完成：版本历史 (\d+) 条、回收站 (\d+) 条/.test(document.body.innerText); i++) {
+    await new Promise((r) => setTimeout(r, 200));
+  }
   const text = document.body.innerText;
   const m = text.match(/清理完成：版本历史 (\\d+) 条、回收站 (\\d+) 条/);
   return { clicked: true, reported: !!m, summary: m ? m[0] : '' };
@@ -474,15 +527,33 @@ check('本地已改 + 远端已改：不覆盖', r.content === 'local-edit', JSO
 check('本地已改 + 远端已改：不重复建条', r.added === 0 && r.count === 1, JSON.stringify(r))
 check('本地已改 + 远端已改：计入冲突', r.conflicted === 1 && r.updated === 0, JSON.stringify(r))
 
+// N95 PM-01 修正：原脚本在此未撤回本地编辑（本地正文仍是 local-edit），只因源 lastSyncAt 推进就断言
+// 第 3 步被远端覆盖成 v3——这恰好把 PM-01「冲突保护跨同步失效」的数据丢失 bug 固化成了预期契约。
+// 现拆为两组真语义断言：A) 未撤回的冲突再次同步仍保留本地；B) 真正未改的干净行正常接收远端更新。
 r = await ev(`${DB}${ACT}
   const src = await db.sources.get('src_a5');
-  // 本地自上次同步后未再修改 → 远端更新应正常落地
+  // 冲突未被用户撤回/处理（本地仍是 local-edit）：再次同步仍须保留本地，不因 lastSyncAt 推进而被覆盖
   const r3 = await A.importRawPrompts([{ title: 'A5 唯一标题', content: 'v3' }],
     { sourceId: 'src_a5', groupMode: 'none', dedupe: true, lastSyncAt: src.lastSyncAt });
   const list = await db.prompts.where('sourceId').equals('src_a5').toArray();
   return { updated: r3.updated, conflicted: r3.conflicted, count: list.length, content: list[0].content };
 `)
-check('本地未改：远端更新落地', r.updated === 1 && r.content === 'v3', JSON.stringify(r))
+check('冲突未撤回再同步：仍保留本地不被覆盖', r.content === 'local-edit' && r.count === 1, JSON.stringify(r))
+check('冲突未撤回再同步：仍计冲突不静默更新', r.conflicted === 1 && r.updated === 0, JSON.stringify(r))
+
+r = await ev(`${DB}${ACT}
+  // 真正「本地未改」：另一条同步后从未在本地编辑过的行（其 updatedAt 等于上次同步基线 now），远端更新应落地
+  await A.importRawPrompts([{ title: 'A5 干净行', content: 'clean-v1', remoteId: 'clean_r1' }],
+    { sourceId: 'src_a5', groupMode: 'none', dedupe: true, lastSyncAt: 0 });
+  const src2 = await db.sources.get('src_a5');
+  const cleanRow = await db.prompts.where('sourceId').equals('src_a5').filter((x) => x.remoteId === 'clean_r1').first();
+  const rClean = await A.importRawPrompts([{ title: 'A5 干净行', content: 'clean-v2', remoteId: 'clean_r1' }],
+    { sourceId: 'src_a5', groupMode: 'none', dedupe: true, lastSyncAt: src2.lastSyncAt });
+  const afterClean = await db.prompts.get(cleanRow.id);
+  const totalRows = (await db.prompts.where('sourceId').equals('src_a5').toArray()).filter((x) => x.remoteId === 'clean_r1').length;
+  return { updated: rClean.updated, conflicted: rClean.conflicted, content: afterClean?.content, count: totalRows };
+`)
+check('本地未改：远端更新落地', r.updated === 1 && r.content === 'clean-v2', JSON.stringify(r))
 check('本地未改：无冲突、无重复', r.conflicted === 0 && r.count === 1, JSON.stringify(r))
 
 r = await ev(`${DB}
@@ -632,7 +703,7 @@ check('墓碑早于本地修改 → 编辑复活', r.exists === true && r.conten
 
 r = await ev(`${DB}
   await db.prompts.bulkDelete(['pm_sem_a','pm_sem_b','pm_sem_d']);
-  await db.tombstones.bulkDelete(['pm_sem_c','pm_sem_d']);
+  const allT = await db.tombstones.toArray(); await db.tombstones.bulkDelete(allT.filter((t) => ['pm_sem_c','pm_sem_d'].includes(t.entityId ?? t.id)).map((t) => t.id));
   return { ok: true };
 `)
 check('显式删除用例数据已清理', r.ok === true)
@@ -713,7 +784,7 @@ r = await ev(`${DB}${ACT}
   const before = await A.countSamplePrompts();
   const removed = await A.removeSamplePrompts();
   const after = await A.countSamplePrompts();
-  const tombstones = await db.tombstones.where('id').anyOf(['pm_sample_a', 'pm_sample_b']).count();
+  const tombstones = (await db.tombstones.toArray()).filter((t) => ['pm_sample_a', 'pm_sample_b'].includes(t.entityId ?? t.id)).length;
   return { before, removed, after, tombstones };
 `)
 check('按「示例」标签计数与删除', r.before >= 2 && r.removed >= 2 && r.after === 0, JSON.stringify(r))
@@ -892,7 +963,7 @@ r = await ev(`${DB}
   const gone = await db.projects.get(p2.id);
   const leftShots = await db.shots.where('projectId').equals(p2.id).count();
   await S.deleteProject(p1.id);
-  const tomb = await db.tombstones.get(p1.id);
+  const tomb = (await db.tombstones.toArray()).find((t) => (t.entityId ?? t.id) === p1.id);
   return { gone: gone === undefined, leftShots, tombKind: tomb?.kind, p1: p1.id, p2: p2.id };
 `)
 check('整库还原删除包外项目并清镜头', r.gone === true && r.leftShots === 0, JSON.stringify(r))
@@ -923,7 +994,7 @@ r = await ev(`${DB}
     await db.assets.where('projectId').equals(p.id).primaryKeys().then((ids) => db.assets.bulkDelete(ids));
     await db.projectVersions.where('projectId').equals(p.id).primaryKeys().then((ids) => db.projectVersions.bulkDelete(ids));
     await db.projects.delete(p.id);
-    await db.tombstones.delete(p.id);
+    const tr = (await db.tombstones.toArray()).find((x) => (x.entityId ?? x.id) === p.id); if (tr) await db.tombstones.delete(tr.id);
   }
   return { ok: true };
 `)
@@ -1668,7 +1739,7 @@ check(
   JSON.stringify(r),
 )
 
+clearTimeout(watchdog)
+cleanup()
 console.log(`\n${total} 项，失败 ${failed} 项\n`)
-b.close()
-vite.stop()
 process.exit(failed ? 1 : 0)

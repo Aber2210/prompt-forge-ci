@@ -110,9 +110,12 @@ export function checkBulkDeletionByIds(
   let deleted = 0
   for (const id of local) if (!next.has(id)) deleted++
   const threshold = Math.max(min, Math.floor(local.size * ratio))
+  // PM-18：min（默认 20）下限只豁免「部分删除」，绝不豁免「整库清空」——
+  // ≥2 条的库被一次删到 0 条始终拦截（哪怕本地只有 10 条）；仅 1 条的单条删除不算批量。
+  const fullWipe = local.size > 1 && next.size === 0
   return {
     // 恰好等于阈值也要拦：100 条删 30 条与 20 条全删都不该被当成"少量删除"
-    blocked: deleted >= threshold,
+    blocked: deleted >= threshold || fullWipe,
     deleted,
     threshold,
     ratio: local.size > 0 ? deleted / local.size : 0,

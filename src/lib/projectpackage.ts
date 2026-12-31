@@ -170,7 +170,8 @@ export async function buildProjectPackage(projectId: string): Promise<ProjectPac
   const assembly = buildAssemblyPlan(ordered, assets, pathById)
   if (assembly.clips.length) {
     entries.push(
-      { name: 'assembly/concat.txt', data: enc.encode(toConcatFile(assembly)) },
+      // concat.txt 位于 assembly/ 子目录：ffmpeg concat 按列表文件目录解析，用 ../assets/... 指向包根 assets/
+      { name: 'assembly/concat.txt', data: enc.encode(toConcatFile(assembly, { relativePrefix: '../' })) },
       { name: 'assembly/assemble.sh', data: enc.encode(toShellScript(`${slugTitle(project.title)}.mp4`)) },
     )
     files.push('assembly/concat.txt', 'assembly/assemble.sh')

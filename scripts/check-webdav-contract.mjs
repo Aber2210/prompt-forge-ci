@@ -169,8 +169,8 @@ try {
       connErr = e
     }
     check(
-      'testConnection 通过（远端目录不存在时自动创建）',
-      !!conn && conn.ok === true && conn.dir === buildUrl(cfg) && conn.entries === 1,
+      'testConnection 通过（远端目录不存在时自动创建，空目录剔除自项后 0 项）',
+      !!conn && conn.ok === true && conn.dir === buildUrl(cfg) && conn.entries === 0,
       connErr ? errOf(connErr) : JSON.stringify(conn),
     )
     const dirPath = path.join(tmpRoot, 'PromptForge')

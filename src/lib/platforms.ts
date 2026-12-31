@@ -246,9 +246,13 @@ const nanoBanana: Platform = {
     const text = ir.textOnImage
       ? ` Render the exact text "${clean(ir.textOnImage)}" with correct spelling and high contrast.`
       : ''
+    // M-073/F-32：T2I 不再静默丢弃负面词，与 i2i 一致改写为正向画面约束（README 承诺「负面词改为正向表述」）
+    const neg = clean(ir.negative)
+      ? ` The result should look clean and professional, with no ${clean(ir.negative)}.`
+      : ''
 
     return {
-      prompt: `${body}.${text}`.replace(/\.\./g, '.').trim(),
+      prompt: `${body}.${text}${neg}`.replace(/\.\./g, '.').trim(),
       params: ir.ratio ? `Aspect ratio: ${ir.ratio}` : undefined,
       tips: [
         '写成讲故事的段落，比关键词罗列有效；带上镜头、光圈、光线等摄影术语。',

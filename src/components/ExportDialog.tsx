@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { Download, Loader2 } from 'lucide-react'
 import type { Group, ProjectBundle, Prompt, Source } from '../lib/types.ts'
 import { downloadFile, buildGroupPathMap } from '../lib/utils.ts'
-import { toCsv, toJsonBundle, toMarkdown, exportPreview, CSV_COLUMNS, CSV_DEFAULT_COLS } from '../lib/exporters.ts'
+import { toCsv, toJsonBundleAsync, toMarkdown, exportPreview, CSV_COLUMNS, CSV_DEFAULT_COLS } from '../lib/exporters.ts'
 import { encryptBundleJson } from '../lib/bundle-crypto.ts'
 import { buildProjectBundles } from '../lib/project-bundles.ts'
 
@@ -49,7 +49,8 @@ export function ExportDialog({
     }
   }, [open])
   const [fmt, setFmt] = useState<'json' | 'csv' | 'markdown'>('json')
-  const [withVersions, setWithVersions] = useState(false)
+  // 默认含版本历史：JSON 完整备份默认保护版本（用户可取消勾选减小体积），N96 G0-SCOPE 收敛
+  const [withVersions, setWithVersions] = useState(true)
   const [csvCols, setCsvCols] = useState<Set<string>>(new Set(CSV_DEFAULT_COLS))
   const toggleCsvCol = (key: string) =>
     setCsvCols((prev) => {
@@ -96,7 +97,7 @@ export function ExportDialog({
         const [projects, shots] = await Promise.all([db.projects.toArray(), db.shots.toArray()])
         bundles = buildProjectBundles(projects, shots)
       }
-      const plain = toJsonBundle(list, groups, sources, versions, bundles)
+      const plain = await toJsonBundleAsync(list, groups, sources, versions, bundles)
       if (encryptJson) {
         setEncrypting(true)
         try {
@@ -147,8 +148,9 @@ export function ExportDialog({
     >
       <div className="space-y-3">
         <div>
-          <Label>{t('export.scope')}</Label>
+          <Label htmlFor="export-scope-select">{t('export.scope')}</Label>
           <Select
+            id="export-scope-select"
             value={scope}
             onChange={(e) => setScope(e.target.value as 'filtered' | 'all' | 'selected')}
             className="w-full"
@@ -164,8 +166,9 @@ export function ExportDialog({
           )}
         </div>
         <div>
-          <Label>{t('common.format')}</Label>
+          <Label htmlFor="export-format-select">{t('common.format')}</Label>
           <Select
+            id="export-format-select"
             value={fmt}
             onChange={(e) => setFmt(e.target.value as 'json' | 'csv' | 'markdown')}
             className="w-full"
@@ -174,6 +177,14 @@ export function ExportDialog({
             <option value="csv">{t('export.format.csv')}</option>
             <option value="markdown">{t('export.format.markdown')}</option>
           </Select>
+          {(fmt === 'csv' || fmt === 'markdown') && (
+            <div
+              role="note"
+              className="mt-1.5 rounded-md border border-warn/40 bg-warn/10 p-2 text-[11.5px] leading-relaxed text-fg-muted"
+            >
+              {t(fmt === 'csv' ? 'export.csvLossyHint' : 'export.mdLossyHint')}
+            </div>
+          )}
           {fmt === 'json' && (
             <label className="mt-1.5 flex items-start gap-2 text-[12px] text-fg-muted">
               <Checkbox checked={withVersions} onChange={setWithVersions} />
@@ -187,8 +198,9 @@ export function ExportDialog({
           )}
           {fmt === 'json' && (
             <div className="mt-2">
-              <Label>{t('export.passphrase')}</Label>
+              <Label htmlFor="export-passphrase-input">{t('export.passphrase')}</Label>
               <Input
+                id="export-passphrase-input"
                 type="password"
                 aria-label={t('export.passphrase')}
                 value={passphrase}
@@ -220,22 +232,15 @@ export function ExportDialog({
             </div>
             <div className="mt-1.5 grid grid-cols-3 gap-y-1.5">
               {CSV_COLUMNS.map((c) => (
-                <div
-                  key={c.key}
-                  role="checkbox"
-                  aria-checked={csvCols.has(c.key)}
-                  tabIndex={0}
-                  className="flex cursor-pointer items-center gap-1.5 text-left text-xs text-fg-muted hover:text-fg"
-                  onClick={() => toggleCsvCol(c.key)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      toggleCsvCol(c.key)
-                    }
-                  }}
-                >
-                  <Checkbox checked={csvCols.has(c.key)} onChange={() => toggleCsvCol(c.key)} />
-                  {c.label}
+                <div key={c.key} className="flex items-center gap-1.5 text-left text-xs text-fg-muted hover:text-fg">
+                  <Checkbox
+                    checked={csvCols.has(c.key)}
+                    onChange={() => toggleCsvCol(c.key)}
+                    aria-label={t(c.labelKey)}
+                  />
+                  <span className="cursor-pointer select-none truncate" onClick={() => toggleCsvCol(c.key)}>
+                    {t(c.labelKey)}
+                  </span>
                 </div>
               ))}
             </div>

@@ -7,18 +7,93 @@
 /// 返回 `None` 表示当前位置不可写（例如 exe 在只读目录 / Program Files），
 /// 这时不指定目录，交回 Tauri 用默认位置，保证应用仍然可用。
 pub(crate) fn portable_data_dir() -> Option<std::path::PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let base = exe.parent()?;
-    let dir = base.join("data");
+    // PM-13：便携 data/ 策略仅限 Windows（Windows 目录结构可随目录拷贝）。
+    // macOS 的 current_exe 在 PromptForge.app/Contents/MacOS/ 下，写同级 data/ 会写进 .app 包内，
+    // 破坏 codesign 封缄并在 Tauri 更新整包替换 .app 时丢库；Linux 同样统一走标准数据目录。
+    #[cfg(windows)]
+    {
+        let exe = std::env::current_exe().ok()?;
+        let base = exe.parent()?;
+        let dir = base.join("data");
 
+        std::fs::create_dir_all(&dir).ok()?;
+
+        // 可写性探测：别在只读位置硬写一个跑不起来的目录
+        let probe = dir.join(".write-probe");
+        std::fs::write(&probe, b"1").ok()?;
+        let _ = std::fs::remove_file(&probe);
+
+        Some(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 纯函数：按目标 OS 与候选环境路径解析平台标准数据目录（便于跨平台单测，不依赖运行宿主 OS）。
+/// - Windows：%LOCALAPPDATA%\com.promptforge.desktop（与原非便携 vault 回落路径完全一致，已有凭据不丢）；
+/// - macOS：~/Library/Application Support/com.promptforge.desktop；
+/// - Linux / 其它 Unix：$XDG_DATA_HOME/com.promptforge.desktop 或 ~/.local/share/com.promptforge.desktop。
+pub(crate) fn resolve_platform_data_dir(
+    os_name: &str,
+    local_appdata: Option<&std::path::Path>,
+    xdg_data_home: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+) -> Option<std::path::PathBuf> {
+    if os_name == "windows" {
+        if let Some(la) = local_appdata.filter(|p| !p.as_os_str().is_empty()) {
+            return Some(la.join("com.promptforge.desktop"));
+        }
+        if let Some(h) = home.filter(|p| !p.as_os_str().is_empty()) {
+            return Some(
+                h.join("AppData")
+                    .join("Local")
+                    .join("com.promptforge.desktop"),
+            );
+        }
+        return None;
+    }
+    let home_ok = home.filter(|p| !p.as_os_str().is_empty());
+    if os_name == "macos" {
+        return home_ok.map(|h| {
+            h.join("Library")
+                .join("Application Support")
+                .join("com.promptforge.desktop")
+        });
+    }
+    if let Some(x) = xdg_data_home.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(x.join("com.promptforge.desktop"));
+    }
+    home_ok.map(|h| {
+        h.join(".local")
+            .join("share")
+            .join("com.promptforge.desktop")
+    })
+}
+
+/// 平台标准数据根目录（创建目录确保可写后返回）。
+pub(crate) fn platform_standard_data_dir() -> Option<std::path::PathBuf> {
+    let la = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from);
+    let xdg = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from);
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let os = std::env::consts::OS;
+    let dir = resolve_platform_data_dir(os, la.as_deref(), xdg.as_deref(), home.as_deref())?;
     std::fs::create_dir_all(&dir).ok()?;
-
-    // 可写性探测：别在只读位置硬写一个跑不起来的目录
-    let probe = dir.join(".write-probe");
-    std::fs::write(&probe, b"1").ok()?;
-    let _ = std::fs::remove_file(&probe);
-
     Some(dir)
+}
+
+/// 全模块统一的「应用数据根目录」（QA-07 / PM-13 / PM-30）：
+/// - Windows 优先便携 exe 同级 data/；只读不可写时回落平台标准目录（与 vault 原回落路径一致）；
+/// - macOS/Linux 直接使用平台标准数据目录，绝不写 .app 或可执行文件目录。
+///
+/// WebView data_directory、凭据 vault secrets.json、流式下载 downloads/、拼接 exports/、crash.log 全部共用此根，
+/// 彻底消除原先「WebView 一套、vault 一套、流式/拼接报错」的三向分裂。
+pub(crate) fn app_data_dir() -> Option<std::path::PathBuf> {
+    if let Some(d) = portable_data_dir() {
+        return Some(d);
+    }
+    platform_standard_data_dir()
 }
 
 /// 崩溃日志脱敏：不作为安全边界，只避免明显凭据被原样写进本地 crash.log。

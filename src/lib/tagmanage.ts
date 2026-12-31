@@ -149,7 +149,7 @@ export function dedupeTags(tags: string[]): string[] {
 
 /** 合并两个标签数组（去重保序：a 的元素在前） */
 export function mergeTagArrays(a: string[], b: string[]): string[] {
-  return [...new Set([...a, ...b].map((t) => t.trim()).filter(Boolean))]
+  return dedupeTags([...a, ...b])
 }
 
 /** 从数组移除指定标签 */

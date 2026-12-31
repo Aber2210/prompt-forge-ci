@@ -11,6 +11,7 @@
  */
 import { RUNTIME, type Runtime } from './platform.ts'
 import { isPlainAtRest, markOpenFailure, parseSealed, PLAIN_PREFIX } from './secrets.ts'
+import { validateCustomHeaders } from './headers.ts'
 
 export const WEBDAV_PASSWORD_REF = 'webdav:password'
 export const WEBDAV_HEADERS_REF = 'webdav:headers'
@@ -180,27 +181,9 @@ export interface WebdavVaultPlanInput {
   existingPassphrase?: VaultStatus | null
 }
 
-const HEADER_NAME_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/
-
-/** 校验自定义请求头 JSON：对象、合法头名、字符串/数字/布尔值、无换行。返回错误文本或 null */
+/** 校验自定义请求头 JSON：统一复用 headers.ts 的校验口径。返回错误文本或 null */
 export function validateVaultHeadersInput(raw: string): string | null {
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    return '自定义请求头不是合法 JSON'
-  }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return '自定义请求头不是合法 JSON 对象'
-  const entries = Object.entries(parsed as Record<string, unknown>)
-  if (entries.length > 64) return '自定义请求头数量过多'
-  for (const [k, v] of entries) {
-    if (!HEADER_NAME_RE.test(k)) return `自定义请求头名称非法：${k}`
-    if (typeof v !== 'string' && typeof v !== 'number' && typeof v !== 'boolean') {
-      return `自定义请求头值必须是字符串/数字/布尔：${k}`
-    }
-    if (/[\r\n]/.test(String(v))) return `自定义请求头值非法：${k}`
-  }
-  return null
+  return validateCustomHeaders(raw)
 }
 
 /**
@@ -300,13 +283,17 @@ export interface VaultMigrationResult {
 }
 
 const migrationFlights = new Map<string, Promise<VaultMigrationResult>>()
+const migrationChains = new Map<string, Promise<void>>()
+const migrationSeqs = new Map<string, number>()
+const latestMigrationSeq = new Map<string, number>()
 
 /**
  * 把 IndexedDB 里旧的凭据值迁入 Rust 安全凭据库：
  * - `enc:v1:<hex>`：密文交给 Rust 内部解封重封（可能需要原生确认，明文不出 Rust）；
  * - `plain:v1:<pw>` / 更早无前缀明文：交给 Rust 加密入库后擦除旧存储。
  * 失败时 fail-closed：不把旧值作为明文返回/使用，保留旧存储等待重试或用户重输。
- * 同一 id 的并发迁移共享同一个 Promise，避免并发加载重复弹确认框。
+ * 同一凭据槽位（id+mode+origin）严格串行写入、相同 storedValue 并发共享同一 Promise 避免重复确认弹窗；
+ * 仅当前槽位最后一次请求返回 clearStored=true，避免旧值后写覆盖新值或误擦并发新写入。
  */
 export function migrateVaultCredential(
   id: string,
@@ -316,28 +303,46 @@ export function migrateVaultCredential(
   ops: VaultOps = vaultOps,
 ): Promise<VaultMigrationResult> {
   if (!origin) return Promise.resolve({ clearStored: false, status: null, failed: false })
-  const key = `${id}|${mode}|${origin}|${storedValue}`
-  const existingFlight = migrationFlights.get(key)
+  const slotKey = JSON.stringify([id, mode, origin])
+  const flightKey = JSON.stringify([id, mode, origin, storedValue])
+  const existingFlight = migrationFlights.get(flightKey)
   if (existingFlight) return existingFlight
-  const flight = (async (): Promise<VaultMigrationResult> => {
-    const { sealed, payload } = parseSealed(storedValue)
-    try {
-      if (sealed) {
-        const status = await ops.importLegacy(id, payload, mode, origin)
-        return { clearStored: true, status, failed: false }
+  const seq = (migrationSeqs.get(slotKey) ?? 0) + 1
+  migrationSeqs.set(slotKey, seq)
+  latestMigrationSeq.set(slotKey, seq)
+  const prev = migrationChains.get(slotKey) ?? Promise.resolve()
+  const flight = prev
+    .catch(() => undefined)
+    .then(async (): Promise<VaultMigrationResult> => {
+      const { sealed, payload } = parseSealed(storedValue)
+      const isLatest = () => latestMigrationSeq.get(slotKey) === seq
+      try {
+        if (sealed) {
+          const status = await ops.importLegacy(id, payload, mode, origin)
+          return { clearStored: isLatest(), status, failed: false }
+        }
+        const plain = isPlainAtRest(storedValue) ? storedValue.slice(PLAIN_PREFIX.length) : payload
+        if (!plain) return { clearStored: isLatest(), status: null, failed: false }
+        const status = await ops.set(id, plain, mode, origin)
+        return { clearStored: isLatest(), status, failed: false }
+      } catch {
+        markOpenFailure()
+        return { clearStored: false, status: null, failed: true }
       }
-      const plain = isPlainAtRest(storedValue) ? storedValue.slice(PLAIN_PREFIX.length) : payload
-      if (!plain) return { clearStored: true, status: null, failed: false }
-      const status = await ops.set(id, plain, mode, origin)
-      return { clearStored: true, status, failed: false }
-    } catch {
-      markOpenFailure()
-      return { clearStored: false, status: null, failed: true }
+    })
+  const tail: Promise<void> = flight.then(
+    () => undefined,
+    () => undefined,
+  )
+  migrationFlights.set(flightKey, flight)
+  migrationChains.set(slotKey, tail)
+  void tail.finally(() => {
+    if (migrationChains.get(slotKey) === tail) {
+      migrationChains.delete(slotKey)
+      latestMigrationSeq.delete(slotKey)
     }
-  })().finally(() => {
-    migrationFlights.delete(key)
+    if (migrationFlights.get(flightKey) === flight) migrationFlights.delete(flightKey)
   })
-  migrationFlights.set(key, flight)
   return flight
 }
 

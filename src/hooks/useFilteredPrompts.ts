@@ -2,6 +2,7 @@ import { useMemo, useRef } from 'react'
 import { parseQuery, suggestTerms, type FilterOptions } from '../lib/search.ts'
 import { updateFilteredList, type FilteredListCache } from '../lib/filtered-list.ts'
 import { buildGroupPathMap } from '../lib/utils.ts'
+import { collectSubtreeGroupIds } from '../lib/sidebar-model.ts'
 import type { Group, Prompt, Source, Tag } from '../lib/types.ts'
 import { useUI } from '../store.ts'
 
@@ -37,6 +38,17 @@ export function useFilteredPrompts({ prompts, groups, tags, sources, idxVersion 
   const totalInStatus = useMemo(() => prompts.filter((p) => p.status === viewStatus).length, [prompts, viewStatus])
   const selectedPrompts = useMemo(() => prompts.filter((p) => selected.has(p.id)), [prompts, selected])
 
+  // 分组视图按子树过滤（含全部后代分组），与侧栏 buildGroupStats.subtreeTotal 徽标计数口径一致（PM-22）
+  const groupViewIds = useMemo(
+    () =>
+      view.kind === 'group' && view.groupId
+        ? collectSubtreeGroupIds(groups ?? [], view.groupId)
+        : view.kind === 'ungrouped'
+          ? ['__none__']
+          : null,
+    [view.kind, view.groupId, groups],
+  )
+
   // 过滤/排序选项仅在相关状态变化时换引用：单条自动保存不改变选项，
   // 由 updateFilteredList 走单条增量路径，避免全库 O(N log N) 重排（P-05）
   const filterOpts = useMemo<FilterOptions>(
@@ -44,8 +56,7 @@ export function useFilteredPrompts({ prompts, groups, tags, sources, idxVersion 
       query,
       types,
       tags: view.kind === 'tag' && view.tag ? [view.tag] : [],
-      groupIds:
-        view.kind === 'group' && view.groupId ? [view.groupId] : view.kind === 'ungrouped' ? ['__none__'] : null,
+      groupIds: groupViewIds,
       sourceId: view.kind === 'source' ? (view.sourceId ?? null) : null,
       status: viewStatus,
       favoriteOnly: view.kind === 'favorites',
@@ -55,7 +66,7 @@ export function useFilteredPrompts({ prompts, groups, tags, sources, idxVersion 
       groupNames,
       sourceNames,
     }),
-    [query, types, view, viewStatus, sort, sortDir, groupNames, sourceNames],
+    [query, types, view, viewStatus, sort, sortDir, groupNames, sourceNames, groupViewIds],
   )
   const listCacheRef = useRef<FilteredListCache | null>(null)
   // filtered 内部引用 idxVersion 驱动含搜索词的查询在索引重建后重算（见 filtered-list.ts）

@@ -298,7 +298,14 @@ console.log('\n上限 / 墓碑 / 增量计数\n')
   check('删除保护：小幅删除不拦', checkBulkDeletionByIds(ids(100, 'a'), ids(90, 'a')).blocked === false)
   check('删除保护：超过 30% 拦下', checkBulkDeletionByIds(ids(100, 'a'), ids(60, 'a')).blocked === true)
   check('删除保护：删除数正确', checkBulkDeletionByIds(ids(100, 'a'), ids(60, 'a')).deleted === 40)
-  check('删除保护：小库按 20 条下限', checkBulkDeletionByIds(ids(10, 'a'), []).blocked === false)
+  check(
+    '删除保护：小库整库清空不设 20 条下限豁免（PM-18 安全契约）',
+    checkBulkDeletionByIds(ids(10, 'a'), []).blocked === true,
+  )
+  check(
+    '删除保护：小库部分删除按 20 条下限豁免（10 删 5 不滥报）',
+    checkBulkDeletionByIds(ids(10, 'a'), ids(5, 'a')).blocked === false,
+  )
   check('删除保护：大库按比例', checkBulkDeletionByIds(ids(1000, 'a'), ids(600, 'a')).blocked === true)
   check('删除保护：边界等于阈值也拦', checkBulkDeletionByIds(ids(100, 'a'), ids(70, 'a')).blocked === true)
   check(

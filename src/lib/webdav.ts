@@ -7,7 +7,8 @@ import {
   readBodyLimited,
   shouldUseProxy,
 } from './http.ts'
-import { boolOr, numOr } from './utils.ts'
+import { boolOr, isPlainHttpUrl, numOr } from './utils.ts'
+import { parseCustomHeaders } from './headers.ts'
 import { MAX_SYNC_BODY_BYTES } from './limits.ts'
 import { HAS_SECRET_VAULT, WEBDAV_HEADERS_REF, WEBDAV_PASSWORD_REF } from './secret-vault.ts'
 
@@ -72,15 +73,33 @@ export function normalizeConfig(c?: Partial<WebdavConfig> | null): WebdavConfig 
  * 约定：所有对外接口的 path 参数都是「相对于 remoteDir」的相对路径，
  * 由这里统一补上 remoteDir，调用方不要重复拼接。
  */
+export function hasPlainHttpWebdavTransport(cfg: { url: string; mode?: string; proxyUrl?: string }): boolean {
+  if (isPlainHttpUrl(cfg.url)) return true
+  return cfg.mode === 'proxy' && isPlainHttpUrl((cfg.proxyUrl ?? '').trim())
+}
+
+function encodePathSegments(raw: string, label: string): string {
+  return raw
+    .replace(/^\/+|\/+$/g, '')
+    .split('/')
+    .filter((seg) => seg.length > 0)
+    .map((seg) => {
+      if (seg === '..') throw new WebdavError(0, `${label} 不能包含 .. 路径段`)
+      return encodeURIComponent(seg)
+    })
+    .join('/')
+}
+
 export function buildUrl(cfg: WebdavConfig, name = ''): string {
   let base = cfg.url.trim()
   if (!base) throw new WebdavError(0, '还没有配置 WebDAV 服务器地址')
   if (!/^https?:\/\//i.test(base)) base = `https://${base}`
   if (!base.endsWith('/')) base += '/'
 
-  const dir = (cfg.remoteDir ?? '').replace(/^\/+|\/+$/g, '')
+  const dir = encodePathSegments(cfg.remoteDir ?? '', 'remoteDir')
+  const rel = name ? encodePathSegments(String(name), '路径') : ''
   let full = dir ? `${base}${dir}/` : base
-  if (name) full += String(name).replace(/^\/+/, '')
+  if (rel) full += rel
   return full
 }
 
@@ -117,22 +136,14 @@ function authHeader(cfg: WebdavConfig): Record<string, string> {
     setHeader(h, 'Authorization', `Basic ${b64}`)
   }
   if (cfg.headers?.trim()) {
-    let extra: unknown
+    let extra: Record<string, string>
     try {
-      extra = JSON.parse(cfg.headers)
-    } catch {
-      throw new WebdavError(0, '自定义请求头不是合法 JSON')
+      extra = parseCustomHeaders(cfg.headers)
+    } catch (e) {
+      throw new WebdavError(0, (e as Error)?.message || '自定义请求头不是合法 JSON')
     }
-    if (!extra || typeof extra !== 'object' || Array.isArray(extra)) {
-      throw new WebdavError(0, '自定义请求头不是合法 JSON 对象')
-    }
-    // 只收合法头名/字符串值：挡住 __proto__ 原型污染与畸形头注入；
     // 同名头按大小写不敏感覆盖，避免出现重复 Authorization 头
-    for (const [k, v] of Object.entries(extra as Record<string, unknown>)) {
-      if (!/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/.test(k)) continue
-      if (typeof v === 'string') setHeader(h, k, v)
-      else if (typeof v === 'number' || typeof v === 'boolean') setHeader(h, k, String(v))
-    }
+    for (const [k, v] of Object.entries(extra)) setHeader(h, k, v)
   }
   return h
 }
@@ -154,6 +165,10 @@ export interface WebdavAuthPlan {
  * 显式传入的 opts.headers（非 WebDAV 直接调用）仍由 request 合并，不受影响。
  */
 export function planWebdavAuth(cfg: WebdavConfig, useVault: boolean = HAS_SECRET_VAULT): WebdavAuthPlan {
+  if (Array.isArray(cfg.transientAuthRefs)) {
+    // 仅测试连接草稿注入的临时凭据引用：由 Rust 按各引用自身绑定来源校验注入，前端不带明文头
+    return { headers: {}, authRefs: [...new Set(cfg.transientAuthRefs)], authUsername: cfg.username || undefined }
+  }
   if (!useVault) return { headers: authHeader(cfg), authRefs: [], authUsername: undefined }
   const authRefs: string[] = []
   if (cfg.hasPassword) authRefs.push(WEBDAV_PASSWORD_REF)
@@ -173,7 +188,7 @@ async function request(method: string, url: string, cfg: WebdavConfig, opts: Req
   if (getAllowPrivate()) {
     // await：白名单在 Rust 侧，必须等登记落地再发请求，否则会被按未登记拦截
     try {
-      await allowPrivateForHost(new URL(url).hostname)
+      await allowPrivateForHost(new URL(url).href)
     } catch {
       /* 忽略非法地址 */
     }
@@ -275,21 +290,13 @@ export function parseMultiStatus(xml: string, baseHref: string): DavEntry[] {
   const out: DavEntry[] = []
   for (const resp of localEls(doc, 'response')) {
     const hrefRaw = childText(resp, 'href') ?? ''
-    // 非标准 DAV 服务器可能返回含 % 非法转义的 href，decodeURIComponent 会抛 URIError
-    // 把整个 PROPFIND 拖垮——单条坏 href 回退原样即可
-    let href: string
+    // 先经 URL 解析归一为合法绝对 URL（相对 href 按 base 拼），保持 %23/%3F 等路径百分号编码原样：
+    // 绝不在 URL 解析前对整条 href decodeURIComponent（会把 %23 变成 # fragment 截断 pathname，导致自项漏剔除 F-47）。
+    let href = hrefRaw
     try {
-      href = decodeURIComponent(hrefRaw)
+      href = new URL(hrefRaw, baseHref).toString()
     } catch {
-      href = hrefRaw
-    }
-    if (!/^https?:\/\//i.test(href)) {
-      // 相对路径：按 base 拼
-      try {
-        href = new URL(hrefRaw, baseHref).toString()
-      } catch {
-        /* 保持原样 */
-      }
+      /* 非标准非法 href 回退原样，不让单条坏项拖垮整批 PROPFIND */
     }
     let isCollection = false
     const rt = localEls(resp, 'resourcetype')[0]
@@ -297,7 +304,16 @@ export function parseMultiStatus(xml: string, baseHref: string): DavEntry[] {
     const lm = childText(resp, 'getlastmodified')
     out.push({
       href,
-      displayName: childText(resp, 'displayname') ?? href.split('/').filter(Boolean).pop() ?? '',
+      displayName: (() => {
+        const dn = childText(resp, 'displayname')
+        if (dn !== undefined && dn !== '') return dn
+        const seg = href.split('/').filter(Boolean).pop() ?? ''
+        try {
+          return decodeURIComponent(seg) || href
+        } catch {
+          return seg || href
+        }
+      })(),
       isCollection,
       size: Number(childText(resp, 'getcontentlength') ?? 0) || 0,
       lastModified: lm ? new Date(lm).getTime() : undefined,
@@ -377,12 +393,19 @@ export interface PutResult {
   etag?: string
 }
 
-export async function upload(cfg: WebdavConfig, path: string, content: string, ifMatch?: string): Promise<PutResult> {
+export async function upload(
+  cfg: WebdavConfig,
+  path: string,
+  content: string,
+  ifMatch?: string,
+  opts?: { ifNoneMatch?: string },
+): Promise<PutResult> {
   await ensureDir(cfg, path.split('/').slice(0, -1).join('/'))
   const headers: Record<string, string> = {
     'Content-Type': 'application/json; charset=utf-8',
   }
   if (ifMatch) headers['If-Match'] = `"${ifMatch.replace(/"/g, '')}"`
+  if (opts?.ifNoneMatch) headers['If-None-Match'] = opts.ifNoneMatch
   const res = await request('PUT', buildUrl(cfg, path), cfg, { body: content, headers })
   return { etag: res.headers.get('ETag')?.replace(/^W\//, '').replace(/"/g, '') ?? undefined }
 }
@@ -404,12 +427,42 @@ export async function testConnection(cfg: WebdavConfig): Promise<{ ok: true; dir
   const probe = `__pf_probe_${Date.now()}.txt`
   try {
     await upload(cfg, probe, 'ok')
-    await remove(cfg, probe)
   } catch (e) {
     throw new WebdavError((e as WebdavError).status, `目录可访问但写入失败：${(e as Error).message}`)
   }
+  // PM-17：探针清理失败与「目录写入失败」分开——写入已成功说明目录可写，删除探针失败不谎报写入失败，
+  // 并做一次补偿重试；仍失败则明确告知用户远端残留的探针文件名供手动清理。
+  try {
+    await remove(cfg, probe)
+  } catch (e1) {
+    try {
+      await remove(cfg, probe)
+    } catch (e2) {
+      throw new WebdavError(
+        (e2 as WebdavError).status || (e1 as WebdavError).status,
+        `目录写入成功，但测试探针清理失败（远端残留文件 ${probe}，请手动删除）：${(e2 as Error).message || (e1 as Error).message}`,
+      )
+    }
+  }
   const list = await propfind(cfg, '', 1)
-  return { ok: true, dir: buildUrl(cfg), entries: list.length }
+  // PROPFIND Depth:1 返回中包含目录自身响应：按归一路径剔除自项再计数，空目录应为 0 项
+  const normPath = (u: string): string => {
+    const rawPath = (() => {
+      try {
+        return new URL(u, buildUrl(cfg, '')).pathname
+      } catch {
+        return u
+      }
+    })()
+    try {
+      return decodeURIComponent(rawPath).replace(/\/+$/, '')
+    } catch {
+      return rawPath.replace(/\/+$/, '')
+    }
+  }
+  const targetPath = normPath(buildUrl(cfg, ''))
+  const entries = list.filter((e) => normPath(e.href) !== targetPath).length
+  return { ok: true, dir: buildUrl(cfg), entries }
 }
 
 export const DATA_FILE = 'prompt-forge.json'

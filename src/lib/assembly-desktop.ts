@@ -263,9 +263,10 @@ export async function assembleProjectOnDesktop(
 
     const ordered = [...data.shots].sort((a, b) => a.order - b.order)
     const readableIds = new Set<string>()
-    const blobs = new Map<string, Blob>()
+    const uriByAssetId = new Map(data.assets.map((a) => [a.id, a.uri] as const))
 
-    // 每镜按 createdAt 从新到旧尝试读取，取“最新的可读 OPFS 片段”；外部 URI/缺失文件跳过并最终计入 missing。
+    // 预检仅确认每镜最新的可读 OPFS 片段（只记 id/uri，不把 Blob 预存进内存 Map，避免大项目句柄/内存驻留）；
+    // 真正的字节读取与 arrayBuffer 物化放到上传循环内逐段完成、用完即释放引用（QA-11）。
     for (const shot of ordered) {
       if (aborted()) return canceled()
       const candidates = data.assets
@@ -273,10 +274,9 @@ export async function assembleProjectOnDesktop(
         .sort((a, b) => b.createdAt - a.createdAt)
       for (const asset of candidates) {
         if (aborted()) return canceled()
-        const blob = await readAsset(asset.uri).catch(() => null)
-        if (blob) {
+        const probe = await readAsset(asset.uri).catch(() => null)
+        if (probe) {
           readableIds.add(asset.id)
-          blobs.set(asset.id, blob)
           break
         }
       }
@@ -310,7 +310,8 @@ export async function assembleProjectOnDesktop(
           await sendCancel()
           return canceled()
         }
-        const blob = blobs.get(clip.assetId)
+        const uri = uriByAssetId.get(clip.assetId)
+        const blob = uri ? await readAsset(uri).catch(() => null) : null
         if (!blob) return { ok: false, error: `片段文件不可读：${clip.name}` }
         const bytes = new Uint8Array(await blob.arrayBuffer())
         if (aborted()) {

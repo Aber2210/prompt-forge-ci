@@ -16,6 +16,8 @@ import { StringDecoder } from 'node:string_decoder'
 import { fileURLToPath } from 'node:url'
 
 export const DEFAULT_PROTOCOL_VERSION = '2025-06-18'
+// 服务端支持的 MCP 协议版本列表（首项为默认最新版本；按 MCP 版本协商约定处理不支持版本）
+const SUPPORTED_PROTOCOL_VERSIONS = [DEFAULT_PROTOCOL_VERSION, '2025-03-26', '2024-11-05']
 export const SERVER_INFO = { name: 'promptforge-mcp', version: '0.1.0' }
 export const SEARCH_DEFAULT_LIMIT = 10
 export const SEARCH_MAX_LIMIT = 50
@@ -210,8 +212,9 @@ export function parseBackup(input) {
   if (Array.isArray(data)) {
     rawPrompts = data
   } else if (isObject(data)) {
-    if (typeof data.format === 'string' && data.format !== 'prompt-forge') {
-      throw new Error(`不支持的备份包 format：${data.format}（需要 prompt-forge 导出包）`)
+    // M-102/F-43：format 字段一旦存在（含 null/123/布尔/对象等非字符串），只要不是 'prompt-forge' 就拒绝
+    if ('format' in data && data.format !== 'prompt-forge') {
+      throw new Error(`不支持的备份包 format：${String(data.format)}（需要 prompt-forge 导出包）`)
     }
     format = 'prompt-forge'
     rawPrompts = Array.isArray(data.prompts)
@@ -402,6 +405,7 @@ export class PromptIndex {
     const tag = typeof opts.tag === 'string' ? opts.tag.trim().replace(/^#/, '').toLowerCase() : ''
     const type = typeof opts.type === 'string' ? opts.type.trim().toLowerCase() : ''
     const group = typeof opts.group === 'string' ? opts.group.trim() : ''
+    const includeTrashed = opts.includeTrashed === true
     const limit = clampLimit(opts.limit)
 
     const groupTarget = group.toLowerCase()
@@ -415,6 +419,8 @@ export class PromptIndex {
     const scored = []
     for (const item of this._items()) {
       const p = item.prompt
+      // DEV-16：默认排除回收站条目，外部 Agent 调用 search_prompts 不应拿到已删除项（可显式 includeTrashed）
+      if (!includeTrashed && (p.status || 'active') === 'trashed') continue
       if (tag && !item.tagsLc.includes(tag)) continue
       if (type && item.typeLc !== type) continue
       if (group) {
@@ -456,6 +462,7 @@ export class PromptIndex {
       id: prompt.id,
       title: prompt.title,
       type: prompt.type,
+      status: prompt.status || 'active',
       tags: prompt.tags,
       groupId: prompt.groupId,
       updatedAt: prompt.updatedAt,
@@ -517,6 +524,11 @@ export const TOOLS = [
         tag: { type: 'string', description: '按标签精确过滤（大小写不敏感，可带 # 前缀）' },
         type: { type: 'string', description: '按类型过滤，如 text / chat / image / video / code / agent' },
         group: { type: 'string', description: '按分组 id 或分组路径过滤（含子分组）' },
+        includeTrashed: {
+          type: 'boolean',
+          description: '是否包含回收站（status=trashed）条目，默认 false 不包含',
+          default: false,
+        },
         limit: {
           type: 'integer',
           minimum: 1,
@@ -583,6 +595,7 @@ export function callTool(index, name, args) {
         tag: typeof input.tag === 'string' ? input.tag : '',
         type: typeof input.type === 'string' ? input.type : '',
         group: typeof input.group === 'string' ? input.group : '',
+        includeTrashed: input.includeTrashed === true,
         limit: input.limit,
       })
       return toolSuccess(payload)
@@ -642,12 +655,14 @@ export function createRpcHandler(index) {
     try {
       switch (method) {
         case 'initialize': {
-          const requested =
-            typeof params.protocolVersion === 'string' && params.protocolVersion.trim()
-              ? params.protocolVersion.trim()
-              : DEFAULT_PROTOCOL_VERSION
+          // M-103：协议版本协商——仅回显服务端确实支持的版本；客户端传不支持版本时回服务端支持版本，非字符串报 -32602
+          if (params.protocolVersion !== undefined && typeof params.protocolVersion !== 'string') {
+            return rpcError(id, -32602, 'Invalid params: protocolVersion 必须是字符串')
+          }
+          const requested = typeof params.protocolVersion === 'string' ? params.protocolVersion.trim() : ''
+          const negotiated = SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : DEFAULT_PROTOCOL_VERSION
           return rpcResult(id, {
-            protocolVersion: requested,
+            protocolVersion: negotiated,
             capabilities: { tools: {} },
             serverInfo: { ...SERVER_INFO },
           })
@@ -678,9 +693,12 @@ export function createRpcHandler(index) {
  * 逐行协议处理器：正确缓冲跨 chunk 的半行数据，兼容 \r\n。
  * 解析失败回 -32700（id:null），并继续处理后续行。
  */
+export const MAX_STDIO_LINE_CHARS = 8 * 1024 * 1024
+
 export function createMessageProcessor({ handleMessage, writeLine, onParseError }) {
   const decoder = new StringDecoder('utf8')
   let buffer = ''
+  let dropUntilNewline = false
 
   const processLine = (rawLine) => {
     const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
@@ -699,19 +717,52 @@ export function createMessageProcessor({ handleMessage, writeLine, onParseError 
 
   return {
     push(chunk) {
-      buffer += typeof chunk === 'string' ? chunk : decoder.write(chunk)
+      const text = typeof chunk === 'string' ? chunk : decoder.write(chunk)
+      if (dropUntilNewline) {
+        // 正处于丢弃超长残余行阶段：只定位下一个换行，丢弃之前内容绝不累积
+        buffer = text
+        const nl = buffer.indexOf('\n')
+        if (nl < 0) return
+        dropUntilNewline = false
+        const rest = buffer.slice(nl + 1)
+        buffer = ''
+        this.push(rest)
+        return
+      }
+      buffer += text
+      if (buffer.indexOf('\n') < 0) {
+        if (buffer.length > MAX_STDIO_LINE_CHARS) {
+          buffer = ''
+          dropUntilNewline = true
+          writeLine(rpcError(null, -32700, `stdio 单行输入超过缓冲上限（${MAX_STDIO_LINE_CHARS} 字符）已丢弃`))
+        }
+        return
+      }
       let idx
       while ((idx = buffer.indexOf('\n')) >= 0) {
         const line = buffer.slice(0, idx)
         buffer = buffer.slice(idx + 1)
+        if (line.length > MAX_STDIO_LINE_CHARS) {
+          writeLine(rpcError(null, -32700, `stdio 单行输入超过缓冲上限（${MAX_STDIO_LINE_CHARS} 字符）已丢弃`))
+          continue
+        }
         processLine(line)
       }
     },
     end() {
       buffer += decoder.end()
+      if (dropUntilNewline) {
+        buffer = ''
+        dropUntilNewline = false
+        return
+      }
       if (buffer.length) {
         const line = buffer
         buffer = ''
+        if (line.length > MAX_STDIO_LINE_CHARS) {
+          writeLine(rpcError(null, -32700, `stdio 单行输入超过缓冲上限（${MAX_STDIO_LINE_CHARS} 字符）已丢弃`))
+          return
+        }
         processLine(line)
       }
     },

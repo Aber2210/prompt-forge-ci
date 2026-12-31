@@ -10,7 +10,7 @@
 //!   用 canonicalize 复核目录仍在 `exports/jobs/<job>` 之下，防路径穿越与符号链接改写。
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Write};
@@ -20,12 +20,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use tauri::http::HeaderMap;
 use tauri::ipc::InvokeBody;
 
-use crate::secrets::{portable_data_dir, redact_secrets};
+use crate::secrets::{app_data_dir, redact_secrets};
 
 /// 单个片段上限：512MB（前端资产上限 200MB，这里留出余量并防御异常调用）。
 pub(crate) const MAX_CLIP_BYTES: usize = 512 * 1024 * 1024;
@@ -351,34 +352,8 @@ fn ensure_clip_size(len: usize) -> Result<(), String> {
     ensure_clip_size_with(len, MAX_CLIP_BYTES)
 }
 
-fn decode_upload_meta_header(value: &str) -> Result<UploadMeta, String> {
-    if value.len() > MAX_META_BYTES.div_ceil(3) * 4 {
-        return Err("pf_assembly_upload 元数据过大".to_string());
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(value)
-        .map_err(|e| format!("pf_assembly_upload 元数据头无效：{e}"))?;
-    if bytes.len() > MAX_META_BYTES {
-        return Err("pf_assembly_upload 元数据过大".to_string());
-    }
-    serde_json::from_slice(&bytes)
-        .map_err(|e| format!("pf_assembly_upload 元数据不是合法 JSON：{e}"))
-}
-
 fn parse_json_byte_array(v: &serde_json::Value) -> Result<Vec<u8>, String> {
-    let arr = v
-        .as_array()
-        .ok_or_else(|| "pf_assembly_upload 回退载荷不是字节数组".to_string())?;
-    ensure_clip_size(arr.len())?;
-    let mut bytes = Vec::with_capacity(arr.len());
-    for item in arr {
-        let b = item
-            .as_u64()
-            .and_then(|n| u8::try_from(n).ok())
-            .ok_or_else(|| "pf_assembly_upload 回退载荷含非法字节".to_string())?;
-        bytes.push(b);
-    }
-    Ok(bytes)
+    crate::ipc_payload::parse_json_bytes_array(v, "pf_assembly_upload", &ensure_clip_size)
 }
 
 /// 旧 JSON 参数形态：`{ job, name, body?: base64 | number[] | null }`（或 `data` 别名）。
@@ -400,9 +375,7 @@ fn parse_legacy_upload_json(v: &serde_json::Value) -> Result<(UploadMeta, Vec<u8
             if s.len() > MAX_CLIP_BYTES.div_ceil(3) * 4 {
                 return Err(format!("片段超过 {}MB 上限", MAX_CLIP_BYTES / 1024 / 1024));
             }
-            base64::engine::general_purpose::STANDARD
-                .decode(s)
-                .map_err(|e| format!("片段 base64 解码失败：{e}"))?
+            crate::ipc_payload::base64_decode(s, "片段 base64 解码失败")?
         }
         Some(other) => parse_json_byte_array(other)?,
     };
@@ -426,51 +399,33 @@ fn parse_upload_payload<'a>(
     body: &'a InvokeBody,
     headers: &HeaderMap,
 ) -> Result<UploadPayload<'a>, String> {
-    let meta_header = headers.get(META_HEADER);
+    if let Some((meta, data)) = crate::ipc_payload::extract_meta_and_body::<UploadMeta>(
+        body,
+        headers,
+        META_HEADER,
+        MAX_META_BYTES,
+        "pf_assembly_upload",
+        &ensure_clip_size,
+    )? {
+        validate_upload_meta(&meta)?;
+        if data.is_empty() {
+            return Err("片段内容为空".to_string());
+        }
+        return Ok(UploadPayload { meta, data });
+    }
     match body {
-        InvokeBody::Raw(bytes) => {
-            let raw = meta_header.and_then(|v| v.to_str().ok()).ok_or_else(|| {
-                "pf_assembly_upload 原始请求体缺少元数据头 x-pf-assembly-meta".to_string()
-            })?;
-            let meta = decode_upload_meta_header(raw)?;
+        InvokeBody::Json(v) => {
+            let (meta, data) = parse_legacy_upload_json(v)?;
             validate_upload_meta(&meta)?;
-            ensure_clip_size(bytes.len())?;
-            if bytes.is_empty() {
+            if data.is_empty() {
                 return Err("片段内容为空".to_string());
             }
             Ok(UploadPayload {
                 meta,
-                data: Cow::Borrowed(bytes.as_slice()),
+                data: Cow::Owned(data),
             })
         }
-        InvokeBody::Json(v) => match meta_header {
-            Some(hv) => {
-                let raw = hv
-                    .to_str()
-                    .map_err(|_| "pf_assembly_upload 元数据头不是合法 ASCII".to_string())?;
-                let meta = decode_upload_meta_header(raw)?;
-                validate_upload_meta(&meta)?;
-                let data = parse_json_byte_array(v)?;
-                if data.is_empty() {
-                    return Err("片段内容为空".to_string());
-                }
-                Ok(UploadPayload {
-                    meta,
-                    data: Cow::Owned(data),
-                })
-            }
-            None => {
-                let (meta, data) = parse_legacy_upload_json(v)?;
-                validate_upload_meta(&meta)?;
-                if data.is_empty() {
-                    return Err("片段内容为空".to_string());
-                }
-                Ok(UploadPayload {
-                    meta,
-                    data: Cow::Owned(data),
-                })
-            }
-        },
+        InvokeBody::Raw(_) => Err("pf_assembly_upload 原始请求体缺少元数据头".to_string()),
     }
 }
 
@@ -567,7 +522,13 @@ fn upload_clip_in(data_dir: &Path, job: &str, name: &str, bytes: &[u8]) -> Resul
 #[tauri::command]
 pub async fn pf_assembly_upload(request: tauri::ipc::Request<'_>) -> Result<(), String> {
     let payload = parse_upload_payload(request.body(), request.headers())?;
-    let data_dir = portable_data_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
+    let data_dir = app_data_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
+    // M-023：与 run_assembly_in 共用同一 per-job 互斥锁；运行中或上传中同 job 重入上传立即拒绝，
+    // 杜绝 ffmpeg 编码读取 clips 期间 remove+rename 替换片段（函数内无 .await，锁不跨 await，future 仍 Send）
+    let busy_lock = job_busy_mutex(&payload.meta.job);
+    let _upload_busy_guard = busy_lock
+        .try_lock()
+        .map_err(|_| "该任务正在拼接或正在上传，拒绝并发上传替换片段".to_string())?;
     upload_clip_in(
         &data_dir,
         &payload.meta.job,
@@ -687,6 +648,38 @@ struct JobControl {
 }
 
 static RUNNING_JOBS: OnceLock<Mutex<HashMap<String, Arc<JobControl>>>> = OnceLock::new();
+/// per-job 忙闲互斥锁：上传片段与执行拼接互斥（M-023）
+static JOB_BUSY_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+/// 输出路径忙集合（跨不同 job 同 output_name 互斥，M-024）
+static BUSY_OUTPUT_PATHS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn job_busy_mutex(job: &str) -> Arc<Mutex<()>> {
+    let mut map = lock_unpoisoned(JOB_BUSY_LOCKS.get_or_init(|| Mutex::new(HashMap::new())));
+    map.entry(job.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+struct OutputPathBusyGuard {
+    key: String,
+}
+
+impl Drop for OutputPathBusyGuard {
+    fn drop(&mut self) {
+        let mut set = lock_unpoisoned(BUSY_OUTPUT_PATHS.get_or_init(|| Mutex::new(HashSet::new())));
+        set.remove(&self.key);
+    }
+}
+
+fn reserve_output_path(path: &Path) -> Result<OutputPathBusyGuard, String> {
+    // Windows 路径大小写不敏感；统一小写键让 a.mp4 与 A.mp4 也共享互斥
+    let key = path.to_string_lossy().to_lowercase();
+    let mut set = lock_unpoisoned(BUSY_OUTPUT_PATHS.get_or_init(|| Mutex::new(HashSet::new())));
+    if !set.insert(key.clone()) {
+        return Err("相同输出文件正在被另一个拼接任务写入，请稍后重试或更换输出名".to_string());
+    }
+    Ok(OutputPathBusyGuard { key })
+}
 
 fn running_jobs() -> &'static Mutex<HashMap<String, Arc<JobControl>>> {
     RUNNING_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -763,7 +756,7 @@ pub fn pf_assembly_cancel(job: String) -> Result<bool, String> {
     if cancel_running_job(&job) {
         return Ok(true);
     }
-    if let Some(data_dir) = portable_data_dir() {
+    if let Some(data_dir) = app_data_dir() {
         remove_job_dir(&data_dir, &job);
     }
     Ok(false)
@@ -855,6 +848,11 @@ fn run_assembly_in(
     ffmpeg_override: Option<&Path>,
 ) -> Result<AssemblyResult, String> {
     validate_job_id(job)?;
+    // 与 pf_assembly_upload 共享同一 per-job 互斥锁：上传未完成时拒绝立即开跑，运行中也拒绝并发上传（M-023）
+    let busy_arc = job_busy_mutex(job);
+    let _job_busy_guard = busy_arc
+        .try_lock()
+        .map_err(|_| "该任务正在上传片段或正在拼接，请稍后重试".to_string())?;
     let job_guard = register_running_job(job)?;
     // 任何结束路径（成功/失败/取消）都清理任务临时目录；最终输出在 exports 根，不受影响。
     let _job_dir_guard = JobDirGuard {
@@ -874,6 +872,8 @@ fn run_assembly_in(
         return Err(ASSEMBLY_CANCELED_ERR.to_string());
     }
     let output = prepare_output_path(data_dir, output_name)?;
+    // M-024：在 remove_file / ffmpeg -y 之前按输出路径占位互斥，不同 job 同 output_name 拒绝并发写同一 MP4
+    let _output_path_guard = reserve_output_path(&output)?;
     let (job_dir, clips) = list_clips(data_dir, job)?;
     let concat_text = build_concat_file(&clips)?;
     let concat_path = job_dir.join("concat.txt");
@@ -979,7 +979,7 @@ fn run_assembly_in(
 /// 执行拼接：固定参数数组调用 ffmpeg（不经 shell），完成后清理 `<exports>/jobs/<job>`。
 #[tauri::command]
 pub async fn pf_assembly_run(job: String, output_name: String) -> Result<AssemblyResult, String> {
-    let data_dir = portable_data_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
+    let data_dir = app_data_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         run_assembly_in(&data_dir, &job, &output_name, None)
     })
@@ -989,6 +989,30 @@ pub async fn pf_assembly_run(job: String, output_name: String) -> Result<Assembl
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn n87_job_and_output_path_reservations_mutually_exclusive() {
+        // M-023：持有 per-job 锁（模拟拼接进行中）时上传侧 try_lock 必须失败，释放后可获取
+        let arc = job_busy_mutex("job_n87_reentry_test");
+        {
+            let _held = lock_unpoisoned(&arc);
+            assert!(arc.try_lock().is_err(), "运行期间同 job 重入上传必须被拒");
+        }
+        assert!(arc.try_lock().is_ok(), "任务结束后锁释放，上传可再次进入");
+
+        // M-024：不同 job 相同规范化输出路径只能一个占位成功，释放后可重入
+        let dir = PathBuf::from("pf-asm-out-mutex-test");
+        let p1 = dir.join("out.mp4");
+        let p2 = dir.join("OUT.mp4"); // 大小写不同也视为同一输出目标
+        let g1 = reserve_output_path(&p1).unwrap();
+        assert!(
+            reserve_output_path(&p2).is_err(),
+            "并发同 output_name 第二任务必须拒绝"
+        );
+        drop(g1);
+        let g2 = reserve_output_path(&p2).unwrap();
+        drop(g2);
+    }
+
     use super::*;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);

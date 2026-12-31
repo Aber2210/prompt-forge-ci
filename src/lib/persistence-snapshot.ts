@@ -1,6 +1,6 @@
 import { db, getSetting, setSetting } from './db.ts'
-import { applyBundle, buildBundle, parseSyncBundleDetailed } from './sync.ts'
-import { parseExportedVersions } from './importdecision.ts'
+import { applyBundle, buildBundle } from './sync.ts'
+import { parseBackupSmart } from './worker-client.ts'
 import { runExclusive } from './cross-tab.ts'
 import {
   fsAccessSupported,
@@ -19,6 +19,7 @@ import {
 const K_LAST_AT = 'safety:lastSnapshotAt'
 const K_LAST_BYTES = 'safety:lastSnapshotBytes'
 const K_FP = 'safety:lastFingerprint'
+const K_FP_TARGETS = 'safety:lastFingerprintsByTarget'
 const OPFS_DIR = 'prompt-forge'
 
 /* ------------------------------------------------------------------ */
@@ -113,23 +114,103 @@ export async function readOpfsSnapshot(name: string): Promise<string | null> {
 /* 4. 快照编排                                                          */
 /* ------------------------------------------------------------------ */
 
-/** 廉价指纹：用于判断「数据变了没」，没变就不写盘 */
+/** FNV-1a 32 位滚动哈希：只把不可逆哈希写进 settings，不落任何原始正文/URL/凭据文本 */
+function mixStr(h: number, s: string): number {
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return h >>> 0
+}
+type HashPart = string | number | undefined | null
+const mixRow = (h: number, parts: HashPart[]): number =>
+  mixStr(h, parts.map((p) => (p === undefined || p === null ? '' : String(p))).join('\u001f') + '\u001e')
+
+/** 内容感知指纹：判断「数据变了没」，没变就不写盘 */
 async function fingerprint(): Promise<string> {
-  // prompts 是万级大表，用 updatedAt 索引取 max + count，避免整表装载 content；
-  // groups/tags/sources 是小表（updatedAt 无索引），保持 toArray 取 count + max。
-  const [pMax, pCount, g, t, s] = await Promise.all([
-    db.prompts
-      .orderBy('updatedAt')
-      .last()
-      .then((p) => p?.updatedAt ?? 0),
-    db.prompts.count(),
+  // 旧指纹只拼 count + max(updatedAt)：漏掉 Studio projects/shots，也漏掉「保留原时间戳/未超最大值」的写入（F-21）。
+  // 改为各表 count + 轻量字段行哈希（prompts 用 contentHash 与长度而非逐字哈希长正文），覆盖快照 bundle 全部组成表。
+  const [prompts, g, t, s, tombs, projs, shots] = await Promise.all([
+    db.prompts.toArray(),
     db.groups.toArray(),
     db.tags.toArray(),
     db.sources.toArray(),
+    db.tombstones.toArray(),
+    db.projects.toArray(),
+    db.shots.toArray(),
   ])
-  const mx = (arr: { updatedAt?: number }[]) => arr.reduce((m, x) => Math.max(m, x.updatedAt ?? 0), 0)
-  // sources 也要参与 max(updatedAt)：只算 count 的话，改 URL/请求头（行数不变）会被误判「没变」跳写快照
-  return [pCount, pMax, g.length, mx(g), t.length, mx(t), s.length, mx(s)].join(':')
+  let hp = 0x811c9dc5
+  for (const p of prompts) {
+    hp = mixRow(hp, [
+      p.id,
+      p.updatedAt,
+      p.contentHash,
+      p.title?.length,
+      p.content?.length,
+      p.negative?.length,
+      p.status,
+      p.favorite,
+      p.pinned,
+      p.rating,
+      p.groupId,
+      p.tags?.length,
+    ])
+  }
+  let hg = 0x811c9dc5
+  for (const x of g) hg = mixRow(hg, [x.id, x.name, x.parentId, x.order, x.updatedAt, x.sourceId])
+  let ht = 0x811c9dc5
+  for (const x of t) ht = mixRow(ht, [x.id, x.name, x.color, x.updatedAt])
+  let hs = 0x811c9dc5
+  for (const x of s) {
+    // 仅纳入「是否有 headers」布尔位，不把任何 Token/密文派生值写进指纹
+    hs = mixRow(hs, [
+      x.id,
+      x.name,
+      x.url,
+      x.format,
+      x.enabled,
+      x.itemCount,
+      x.lastSyncAt,
+      x.updatedAt,
+      x.headers ? 1 : 0,
+    ])
+  }
+  let htb = 0x811c9dc5
+  for (const x of tombs) htb = mixRow(htb, [x.id, x.kind, x.deletedAt])
+  let hpj = 0x811c9dc5
+  for (const x of projs) hpj = mixRow(hpj, [x.id, x.title, x.status, x.targetDurationSec, x.updatedAt])
+  let hsh = 0x811c9dc5
+  for (const x of shots) {
+    hsh = mixRow(hsh, [
+      x.id,
+      x.projectId,
+      x.order,
+      x.durationSec,
+      x.status,
+      x.camera,
+      x.prompt,
+      x.negative,
+      x.updatedAt,
+    ])
+  }
+  return [
+    prompts.length,
+    hp,
+    g.length,
+    hg,
+    t.length,
+    ht,
+    s.length,
+    hs,
+    tombs.length,
+    htb,
+    projs.length,
+    hpj,
+    shots.length,
+    hsh,
+  ]
+    .map((n) => (n >>> 0).toString(16))
+    .join(':')
 }
 
 export interface SnapshotResult {
@@ -162,9 +243,24 @@ export function takeSnapshot(force = false): Promise<SnapshotResult> {
 
 async function takeSnapshotNow(force: boolean): Promise<SnapshotResult> {
   const fp = await fingerprint()
+  // PM-09：单独记录「镜像文件最后成功写入的指纹」，只当 fileOk 时才推进它。
+  // 镜像已绑定但其指纹落后（例如上次镜像写失败而 OPFS 成功、共享 K_FP 已推进）时，
+  // 非 force 快照也不得跳过；未绑定镜像时跳过语义与原 K_FP 完全一致。
+  const rawFpMap = await getSetting<Record<string, unknown>>(K_FP_TARGETS, {})
+  const prevFileFp =
+    rawFpMap && typeof rawFpMap === 'object' && !Array.isArray(rawFpMap) && typeof rawFpMap.file === 'string'
+      ? rawFpMap.file
+      : ''
+  const mirrorBound = (await getSnapshotFileName()) !== null
+  const lastAnyFp = await getSetting<string>(K_FP, '')
+
   if (!force) {
-    const last = await getSetting<string>(K_FP, '')
-    if (last === fp) return { ok: true, target: 'none', bytes: 0, at: Date.now(), skipped: true }
+    if (!mirrorBound && lastAnyFp === fp) {
+      return { ok: true, target: 'none', bytes: 0, at: Date.now(), skipped: true }
+    }
+    if (mirrorBound && prevFileFp === fp && lastAnyFp === fp) {
+      return { ok: true, target: 'none', bytes: 0, at: Date.now(), skipped: true }
+    }
   }
 
   const bundle = await buildBundle()
@@ -174,7 +270,7 @@ async function takeSnapshotNow(force: boolean): Promise<SnapshotResult> {
   let target: SnapTarget = 'none'
   let fileOk = false
 
-  // ① 本地镜像文件（句柄读写封装在 persistence-core）
+  // ① 本地镜像文件（句柄读写封装在 persistence-core；未绑定/未授权时它自身快速返回 false）
   if (await writeMirrorFile(json)) {
     fileOk = true
     target = 'file'
@@ -193,6 +289,7 @@ async function takeSnapshotNow(force: boolean): Promise<SnapshotResult> {
   await setSetting(K_LAST_AT, at)
   await setSetting(K_LAST_BYTES, bytes)
   await setSetting(K_FP, fp)
+  await setSetting(K_FP_TARGETS, { file: fileOk ? fp : prevFileFp || undefined })
   return { ok: true, target, bytes, at }
 }
 
@@ -207,12 +304,9 @@ async function restoreSnapshotNow(
   json: string,
 ): Promise<{ ok: boolean; error?: string; imported?: number; versions?: number }> {
   try {
-    // 走 parseSyncBundle 做字段级校验 + contentHash 归一化，不裸 JSON.parse
-    const { bundle, raw } = parseSyncBundleDetailed(json)
+    // 走 parseSyncBundleDetailed（大快照自动在 Worker 中执行）做字段级校验 + contentHash 归一化，不裸 JSON.parse
     // 整库还原（含版本历史，同一事务）：带 versions 字段才动版本表，不带则保留现有历史
-    const versionsToRestore = Object.prototype.hasOwnProperty.call(raw, 'versions')
-      ? parseExportedVersions(raw.versions, new Set(bundle.prompts.map((p) => p.id)))
-      : undefined
+    const { bundle, versions: versionsToRestore } = await parseBackupSmart(json)
     await applyBundle(bundle, 0, true, versionsToRestore)
     return { ok: true, imported: bundle.prompts?.length ?? 0, versions: versionsToRestore?.length ?? 0 }
   } catch (e) {

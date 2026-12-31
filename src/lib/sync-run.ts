@@ -4,18 +4,7 @@
  */
 import { getSetting, setSetting } from './db.ts'
 import type { DavEntry, SyncBundle, SyncDirection, WebdavConfig } from './types.ts'
-import {
-  BACKUP_DIR,
-  DATA_FILE,
-  WebdavError,
-  download,
-  ensureDir,
-  exists,
-  propfind,
-  remove,
-  testConnection,
-  upload,
-} from './webdav.ts'
+import { BACKUP_DIR, DATA_FILE, WebdavError, download, ensureDir, exists, propfind, remove, upload } from './webdav.ts'
 import { createKeyedSingleFlight } from './concurrency.ts'
 import { toast, patchSync, getSyncStatus } from './uibridge.ts'
 import { getLang, translate } from './i18n.ts'
@@ -79,10 +68,6 @@ const dataPath = () => DATA_FILE
 
 function setSync(patch: Partial<{ status: 'idle' | 'syncing' | 'ok' | 'error'; message: string; lastSyncAt: number }>) {
   patchSync(patch)
-}
-
-export async function testWebdav(cfg: WebdavConfig) {
-  return testConnection(cfg)
 }
 
 /**
@@ -150,7 +135,7 @@ async function syncNowRun(direction: SyncDirection): Promise<SyncReport> {
   const cfg = await getWebdavConfig()
   if (!isConfigured(cfg)) throw new WebdavError(0, '还没有配置 WebDAV 服务器')
 
-  setSync({ status: 'syncing', message: '正在同步…' })
+  setSync({ status: 'syncing', message: translate(getLang(), 'webdav.msg.syncing') })
   try {
     await ensureDir(cfg, '')
     const path = dataPath()
@@ -211,15 +196,23 @@ async function syncNowRun(direction: SyncDirection): Promise<SyncReport> {
       return done(report)
     }
 
-    /* 首次上传：远端还没有数据文件 */
+    /* 首次上传：远端还没有数据文件——If-None-Match:* 乐观锁防并发创建者被无条件覆盖（F-06/M-091） */
     if (!remoteEntry) {
-      await upload(cfg, path, await encode(local))
-      return complete(`已初始化远端（${local.prompts.length} 条）`, {
-        direction,
-        stats: { pulled: 0, pushed: local.prompts.length, deleted: 0, conflicts: 0, conflictItems: [] },
-        message: '已初始化远端',
-      })
+      const initLocal = await buildBundle()
+      try {
+        await upload(cfg, path, await encode(initLocal), undefined, { ifNoneMatch: '*' })
+        return complete(translate(getLang(), 'webdav.msg.initRemoteCount', { count: initLocal.prompts.length }), {
+          direction,
+          stats: { pulled: 0, pushed: initLocal.prompts.length, deleted: 0, conflicts: 0, conflictItems: [] },
+          message: translate(getLang(), 'webdav.msg.initRemote'),
+        })
+      } catch (e) {
+        if ((e as WebdavError).status !== 412) throw e
+        // 并发创建者在 PROPFIND 404 与 PUT 间隙抢先写入：拉取对方远端文件转入下方合并，绝不覆盖对方数据
+      }
     }
+    const activeEntry = remoteEntry ?? (await exists(cfg, path))
+    if (!activeEntry) throw new WebdavError(412, '远端刚被并发创建但随后无法读取，请重试同步')
 
     /* 强制上传：用本地覆盖远端 */
     if (direction === 'push') {
@@ -239,11 +232,27 @@ async function syncNowRun(direction: SyncDirection): Promise<SyncReport> {
           }
         }
       }
-      await upload(cfg, path, await encode(local), remoteEntry.etag)
-      return complete('已用本地覆盖远端', {
+      const freshPush = await buildBundle()
+      // PM-18：push 是用本地覆盖远端，真正可能被删的是「远端有而本地没有」的条目。
+      // 先读取并验签远端现有内容（404 说明远端尚无文件无需守卫），把远端现有条目对 push 后结果做净删除检查，
+      // 防止空库/残库本地把远端整库静默覆盖掉（轮转备份仍在前面执行，授权同样一次性用后复位）。
+      try {
+        const remoteBeforeText = await download(cfg, path)
+        const parsedRemoteBefore = parseSyncBundleDetailed(remoteBeforeText)
+        await assertRemoteAuth(parsedRemoteBefore.raw, auth)
+        assertNotBulkDelete(parsedRemoteBefore.bundle, freshPush)
+      } catch (e) {
+        if ((e as WebdavError).status === 404) {
+          // 远端文件不存在则没有远端条目可删
+        } else {
+          throw e
+        }
+      }
+      await upload(cfg, path, await encode(freshPush), activeEntry.etag)
+      return complete(translate(getLang(), 'webdav.msg.overwriteRemote'), {
         direction,
-        stats: { pulled: 0, pushed: local.prompts.length, deleted: 0, conflicts: 0, conflictItems: [] },
-        message: '已上传',
+        stats: { pulled: 0, pushed: freshPush.prompts.length, deleted: 0, conflicts: 0, conflictItems: [] },
+        message: translate(getLang(), 'webdav.msg.uploaded'),
       })
     }
 
@@ -261,11 +270,11 @@ async function syncNowRun(direction: SyncDirection): Promise<SyncReport> {
 
     if (direction === 'pull') {
       await applyBundle(bundle, local.updatedAt)
-      return complete(`已拉取：新增/更新 ${stats.pulled}，清理 ${stats.deleted}`, {
+      return complete(translate(getLang(), 'webdav.msg.pullDetail', { pulled: stats.pulled, deleted: stats.deleted }), {
         direction,
         stats,
         remoteUpdatedAt: remote.updatedAt,
-        message: '已拉取',
+        message: translate(getLang(), 'webdav.msg.pulled'),
       })
     }
 
@@ -285,18 +294,21 @@ async function syncNowRun(direction: SyncDirection): Promise<SyncReport> {
       }
     }
 
-    const payload = await encode(bundle)
+    // 上传基于 applyBundle 后最新 DB 快照：包含窗口内保住但不在 t0 bundle 中的本地新编辑（F-07/M-092）
+    const payload = await encode(await buildBundle())
     try {
-      await upload(cfg, path, payload, remoteEntry.etag)
+      await upload(cfg, path, payload, activeEntry.etag)
     } catch (e) {
       if ((e as WebdavError).status === 412) {
         // 远端在合并期间又被改动：重新拉一次再合并重试
         const again = await download(cfg, path)
         const { bundle: remote2, raw: raw2 } = parseSyncBundleDetailed(again)
         await assertRemoteAuth(raw2, auth)
-        const merged2 = mergeBundles(bundle, remote2)
-        assertNotBulkDelete(local, merged2.bundle)
-        await applyBundle(merged2.bundle, local.updatedAt)
+        // 二次合并基于当前最新 DB 状态而非 t0 的合并结果（F-07/M-092）
+        const latestDbBundle = await buildBundle()
+        const merged2 = mergeBundles(latestDbBundle, remote2)
+        assertNotBulkDelete(latestDbBundle, merged2.bundle)
+        await applyBundle(merged2.bundle, latestDbBundle.updatedAt)
         // stats.conflictItems 已在首次合并后落盘（见上方 persistConflicts），
         // 这里只追加二次合并新产生的冲突，避免同一批冲突被重复留档
         const newConflicts = merged2.stats.conflictItems
@@ -305,24 +317,29 @@ async function syncNowRun(direction: SyncDirection): Promise<SyncReport> {
         const entry2 = await exists(cfg, path)
         if (!entry2?.etag)
           throw new WebdavError(412, '远端并发修改且无法获取最新版本号，已放弃本次上传（本地合并结果已保存）')
-        await upload(cfg, path, await encode(merged2.bundle), entry2.etag)
-        return complete(`检测到并发修改，已二次合并（拉取 ${merged2.stats.pulled}）`, {
+        await upload(cfg, path, await encode(await buildBundle()), entry2.etag)
+        return complete(translate(getLang(), 'webdav.msg.mergedConcurrentDetail', { count: merged2.stats.pulled }), {
           direction,
           stats: {
             ...merged2.stats,
             conflicts: stats.conflicts + merged2.stats.conflicts,
             conflictItems: allConflicts,
           },
-          message: '已合并并发修改',
+          message: translate(getLang(), 'webdav.msg.mergedConcurrent'),
         })
       }
       throw e
     }
 
-    const msg = `同步完成：拉取 ${stats.pulled} · 上传 ${stats.pushed} · 清理 ${stats.deleted}${stats.conflicts ? ` · 同分冲突 ${stats.conflicts}` : ''}`
+    const msg =
+      translate(getLang(), 'webdav.msg.syncDone', {
+        pulled: stats.pulled,
+        pushed: stats.pushed,
+        deleted: stats.deleted,
+      }) + (stats.conflicts ? translate(getLang(), 'webdav.msg.conflictsSuffix', { count: stats.conflicts }) : '')
     return complete(msg, { direction, stats, remoteUpdatedAt: remote.updatedAt, message: msg })
   } catch (e) {
-    const msg = (e as Error).message || '同步失败'
+    const msg = (e as Error).message || translate(getLang(), 'webdav.msg.syncFailed')
     setSync({ status: 'error', message: msg })
     throw e
   }
@@ -378,7 +395,14 @@ let timer: ReturnType<typeof setInterval> | null = null
 async function persistConflicts(items: SyncConflict[]) {
   const key = 'sync:conflicts'
   const existing = await getSetting<SyncConflict[]>(key, [])
-  const merged = [...existing, ...items].slice(0, 50) // 上限 50 条
+  // 按冲突 id 去重（同冲突刷新为最新双版本并排到末尾），超上限保留最近 50 条：
+  // 防止同一冲突每次同步重复入档灌满 50 条、把新冲突挤掉（M-093）。
+  const byId = new Map<string, SyncConflict>()
+  for (const c of [...existing, ...items]) {
+    byId.delete(c.id)
+    byId.set(c.id, c)
+  }
+  const merged = [...byId.values()].slice(-50) // 上限 50 条（保留最新）
   await setSetting(key, merged)
 }
 
@@ -428,16 +452,26 @@ export function stopAutoSync() {
 
 /** 启动时：若开启自动同步且已超过间隔，则静默同步一次 */
 export async function autoSyncOnStart() {
-  const cfg = await getWebdavConfig()
-  if (!isConfigured(cfg) || !cfg.auto) return
-  const last = await getSetting<number>('webdav:lastSyncAt', 0)
-  if (Date.now() - last < Math.max(1, cfg.intervalMin) * 60_000) {
-    setSync({ status: 'ok', message: `上次同步 ${new Date(last).toLocaleString('zh-CN')}`, lastSyncAt: last })
-    return
-  }
-  try {
-    await syncNow('bidirectional')
-  } catch {
-    /* 已记录 */
-  }
+  // PM-18：启动补跑与定时自动同步共用 'pf:auto-sync' 跨标签命名锁，拿不到锁的标签页直接跳过，
+  // 避免两个标签同时启动时同时补跑并发 PUT 网盘或同时写本地快照。
+  await runExclusive('pf:auto-sync', async () => {
+    const cfg = await getWebdavConfig()
+    if (!isConfigured(cfg) || !cfg.auto) return
+    const last = await getSetting<number>('webdav:lastSyncAt', 0)
+    if (Date.now() - last < Math.max(1, cfg.intervalMin) * 60_000) {
+      setSync({
+        status: 'ok',
+        message: translate(getLang(), 'webdav.msg.lastSyncAt', {
+          time: new Date(last).toLocaleString(getLang() === 'en' ? 'en-US' : 'zh-CN'),
+        }),
+        lastSyncAt: last,
+      })
+      return
+    }
+    try {
+      await syncNow('bidirectional')
+    } catch {
+      /* 已记录 */
+    }
+  })
 }

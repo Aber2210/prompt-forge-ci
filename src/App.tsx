@@ -6,13 +6,14 @@ import { engine } from './lib/search.ts'
 import { loadShortcutBindings, setProxy } from './lib/actions.ts'
 import { getWebdavConfig, isConfigured, loadConflicts, syncNow } from './lib/sync.ts'
 import { downloadFile } from './lib/utils.ts'
-import { buildDiagnosticsReport, recordDiag } from './lib/diagnostics.ts'
+import { buildDiagnosticsReport, isBenignRejection } from './lib/diagnostics.ts'
 import { applyTheme, initTheme, useUI, type Theme } from './store.ts'
 import { Sidebar } from './components/Sidebar.tsx'
 import { useAppStartup } from './hooks/useAppStartup.ts'
 import { useI18n } from './hooks/useI18n.ts'
 import { useGlobalShortcuts } from './hooks/useGlobalShortcuts.ts'
 import { useFilteredPrompts } from './hooks/useFilteredPrompts.ts'
+import { reconcilePromptList, subscribePromptsBroadcast } from './lib/prompts-broadcast.ts'
 import { BatchActionBar } from './components/BatchActionBar.tsx'
 
 // Studio 走路由级懒加载：画布与分镜编辑不属于首屏，避免把主包继续撑大
@@ -151,10 +152,11 @@ export default function App() {
   // （开发期也方便在控制台看到 —— handler 里 console.warn 留痕）
   useEffect(() => {
     const onUnhandled = (e: PromiseRejectionEvent) => {
+      // 诊断记录由 main.tsx 的 installGlobalHandlers 统一落盘（此处不再重复 recordDiag，避免 MAX_ENTRIES 有效容量减半）；
+      // 用户主动取消等良性拒绝不弹全局错误 toast。
+      if (isBenignRejection(e.reason)) return
       const msg = e.reason instanceof Error ? e.reason.message : String(e.reason ?? t('app.unknownError'))
       console.warn('[unhandledrejection]', msg, e.reason)
-      // 全局兜底同时落诊断记录（已脱敏），便于事后导出定位来源
-      recordDiag('error', msg, e.reason instanceof Error ? e.reason.stack : undefined)
       useUI.getState().toast(t('app.actionFailed', { msg }), 'error')
     }
     window.addEventListener('unhandledrejection', onUnhandled)
@@ -193,8 +195,10 @@ export default function App() {
         loadShortcutBindings().then((b) => {
           if (!cancelled) useUI.getState().setShortcutBindings(b)
         })
-        const list = await db.prompts.toArray()
+        const rawList = await db.prompts.toArray()
         if (cancelled) return
+        // 未变化条目复用旧引用：search.syncFrom 引用短路有效，列表不会全量重渲染（DEV-13）
+        const list = reconcilePromptList(useUI.getState().prompts, rawList)
         useUI.getState().setAllPrompts(list)
         if (firstLoadRef.current) {
           firstLoadRef.current = false
@@ -217,6 +221,21 @@ export default function App() {
       clearTimeout(timer)
     }
   }, [reloadSeq])
+
+  // 跨标签页 prompts 同步（DEV-13）：其它标签写库提交后收到失效广播，防抖回读本地 IndexedDB。
+  // 不递增本标签 reloadSeq（不重复触发 seedIfEmpty / 快捷键重载），只同步 store.prompts 与搜索索引。
+  useEffect(() => {
+    return subscribePromptsBroadcast(() => {
+      void db.prompts
+        .toArray()
+        .then((rawList) => {
+          const list = reconcilePromptList(useUI.getState().prompts, rawList)
+          useUI.getState().setAllPrompts(list)
+          engine.syncFrom(list)
+        })
+        .catch(() => {})
+    }, 120)
+  }, [])
 
   useEffect(() => {
     const unsub = engine.subscribe(() => setIdxVersion(engine.getVersion()))
@@ -279,7 +298,7 @@ export default function App() {
         applyTheme(t)
       },
     }),
-    [theme, setTheme],
+    [theme, setTheme, setDialog],
   )
 
   return (

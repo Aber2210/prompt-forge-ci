@@ -2,6 +2,7 @@ import { db, getSetting, setSetting, notifyPromptsChanged, migrateLegacyVideoPro
 import { boolOr, numOr } from './utils.ts'
 import { getDeviceIdSync } from './device.ts'
 import { normalizeMergeWindow } from './timeline.ts'
+import { writeTombstonesToTable } from './tombstones.ts'
 
 /**
  * 存储维护：解决「数据只增不减」。
@@ -84,21 +85,25 @@ export async function getLastMaintenanceAt(): Promise<number> {
  * 避免对每个 promptId 各查一次。
  */
 async function pruneVersions(cutoff: number, keep: number): Promise<number> {
-  const totals = new Map<string, number>()
-  await db.versions.each((v) => totals.set(v.promptId, (totals.get(v.promptId) ?? 0) + 1))
-
-  const seen = new Map<string, number>()
-  const doomed: string[] = []
+  // 单遍 orderBy('createdAt') 升序扫描并按 promptId 收集轻量 (id, createdAt)，替代两遍全表逐行扫描（M-064）；
+  // 决策与原先完全一致：升序前 (total - keep) 条超编删除，其余 createdAt < cutoff 也删除。
+  const byPrompt = new Map<string, { id: string; createdAt: number }[]>()
   await db.versions.orderBy('createdAt').each((v) => {
-    const n = (seen.get(v.promptId) ?? 0) + 1
-    seen.set(v.promptId, n)
-    const total = totals.get(v.promptId) ?? 0
-    if (n <= total - keep) {
-      doomed.push(v.id)
-      return
+    let list = byPrompt.get(v.promptId)
+    if (!list) {
+      list = []
+      byPrompt.set(v.promptId, list)
     }
-    if (v.createdAt < cutoff) doomed.push(v.id)
+    list.push({ id: v.id, createdAt: v.createdAt })
   })
+
+  const doomed: string[] = []
+  for (const list of byPrompt.values()) {
+    const excess = list.length - keep
+    for (let i = 0; i < list.length; i++) {
+      if (i < excess || list[i].createdAt < cutoff) doomed.push(list[i].id)
+    }
+  }
 
   if (doomed.length) await db.versions.bulkDelete(doomed)
   return doomed.length
@@ -108,8 +113,8 @@ async function pruneVersions(cutoff: number, keep: number): Promise<number> {
  * 清理孤儿版本：promptId 不在 prompts 表中的版本行。
  * 同步删除传播（applyBundle 删 prompt 不删 versions）会让版本表持续膨胀。
  */
-export async function pruneOrphanVersions(): Promise<number> {
-  const promptIds = new Set(await db.prompts.toCollection().primaryKeys())
+export async function pruneOrphanVersions(sharedPromptIds?: ReadonlySet<string>): Promise<number> {
+  const promptIds = sharedPromptIds ?? new Set(await db.prompts.toCollection().primaryKeys())
   const doomed: string[] = []
   await db.versions.each((v) => {
     if (!promptIds.has(v.promptId)) doomed.push(v.id)
@@ -122,8 +127,8 @@ export async function pruneOrphanVersions(): Promise<number> {
  * 清理孤儿 runPresets 设置键：`runPresets:<promptId>` 中 promptId 不在 prompts 表的。
  * deleteForever/purgeTrash/deleteSource 删条目时不清这些键，settings 表永久膨胀。
  */
-export async function pruneRunPresetKeys(): Promise<number> {
-  const promptIds = new Set(await db.prompts.toCollection().primaryKeys())
+export async function pruneRunPresetKeys(sharedPromptIds?: ReadonlySet<string>): Promise<number> {
+  const promptIds = sharedPromptIds ?? new Set(await db.prompts.toCollection().primaryKeys())
   const allKeys = await db.settings.toCollection().primaryKeys()
   const doomed = allKeys.filter((k) => {
     const s = String(k)
@@ -147,7 +152,10 @@ async function purgeTrash(cutoff: number): Promise<number> {
   // 下一轮同步对端就会把条目推回来。
   await db.transaction('rw', db.prompts, db.tombstones, db.versions, async () => {
     await db.prompts.bulkDelete(ids)
-    await db.tombstones.bulkPut(ids.map((id) => ({ id, kind: 'prompt' as const, deletedAt: Date.now(), deviceId })))
+    await writeTombstonesToTable(
+      db.tombstones,
+      ids.map((id) => ({ id, kind: 'prompt' as const, deletedAt: Date.now(), deviceId })),
+    )
     // 一次 anyOf 捞出所有待删条目的版本主键，逐个 id 查是 N+1
     const vs = await db.versions.where('promptId').anyOf(ids).primaryKeys()
     if (vs.length) await db.versions.bulkDelete(vs)
@@ -163,14 +171,16 @@ async function purgeTrash(cutoff: number): Promise<number> {
  * @param force  true = 忽略「已启用 / 24 小时节流」直接跑（手动点击用）
  */
 export async function runMaintenance(force = false): Promise<MaintenanceStat> {
-  // 幂等补跑旧版内嵌分镜 → 视频项目迁移（v4 upgrade 漏跑或旧备份恢复后的兜底）
-  await migrateLegacyVideoProjects()
   const s = await getRetention()
+  // 先判开关与 24h 节流：未启用或节流窗口内直接返回，不先跑全表旧视频迁移写事务（M-065）
   if (!force) {
     if (!s.enabled) return { ...EMPTY, skipped: true }
     const last = await getLastMaintenanceAt()
     if (last && Date.now() - last < THROTTLE) return { ...EMPTY, at: last, skipped: true }
   }
+
+  // 通过节流/手动触发后：幂等补跑旧版内嵌分镜 → 视频项目迁移（内部已去 N+1）
+  await migrateLegacyVideoProjects()
 
   const now = Date.now()
   // 0/非法值按「不清理」处理：避免 versionKeep=0 或 versionDays=0/trashDays=0 时
@@ -178,8 +188,10 @@ export async function runMaintenance(force = false): Promise<MaintenanceStat> {
   const versions =
     s.versionKeep > 0 && s.versionDays > 0 ? await pruneVersions(now - s.versionDays * DAY, s.versionKeep) : 0
   const trashed = s.trashDays > 0 ? await purgeTrash(now - s.trashDays * DAY) : 0
-  const orphans = await pruneOrphanVersions()
-  const runPresets = await pruneRunPresetKeys()
+  // 孤儿版本与孤儿预设键共享同一份 prompts 主键快照，只读一次主键集合（M-064）
+  const promptIds = new Set(await db.prompts.toCollection().primaryKeys())
+  const orphans = await pruneOrphanVersions(promptIds)
+  const runPresets = await pruneRunPresetKeys(promptIds)
 
   await setSetting('lastMaintenanceAt', now)
   return { versions, trashed, orphans, runPresets, at: now }

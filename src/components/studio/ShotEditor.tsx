@@ -56,7 +56,28 @@ export function ShotEditor({
   const { t } = useI18n()
   const [draft, setDraft] = useState(shot)
   const toast = useUI((s) => s.toast)
-  useEffect(() => setDraft(shot), [shot.id])
+  // 记录本地真正改过的字段：外部同一 shot 更新时只覆盖未编辑字段；保存/生成前只提交脏字段补丁（M-108）
+  const dirtyKeysRef = useRef<Set<keyof Shot>>(new Set())
+  const editDraft = (patch: Partial<Shot>) => {
+    for (const k of Object.keys(patch) as (keyof Shot)[]) dirtyKeysRef.current.add(k)
+    setDraft((d) => ({ ...d, ...patch }))
+  }
+  const shotRef = useRef(shot)
+  shotRef.current = shot
+  useEffect(() => {
+    dirtyKeysRef.current.clear()
+    setDraft(shotRef.current)
+    // 仅在切换镜头（shot.id 变化）时全量重置本地草稿；外部同 shot 更新由下方合并 effect 处理
+  }, [shot.id])
+  useEffect(() => {
+    setDraft((cur) => {
+      const next = { ...shot }
+      for (const k of dirtyKeysRef.current) {
+        ;(next as Record<string, unknown>)[k] = cur[k]
+      }
+      return next
+    })
+  }, [shot])
   const runs = useLiveQuery(() => db.runs.where('shotId').equals(shot.id).reverse().sortBy('startedAt'), [shot.id], [])
   const provider = useLiveQuery(() => loadProvider(), [])
   const [running, setRunning] = useState<GenerationKind | null>(null)
@@ -68,17 +89,28 @@ export function ShotEditor({
     }
   }, [shot.id])
   const idx = shots.findIndex((s) => s.id === shot.id)
+  const buildPatch = (): Partial<Omit<Shot, 'id' | 'projectId'>> => {
+    const keys = dirtyKeysRef.current
+    const patch: Partial<Omit<Shot, 'id' | 'projectId'>> = {}
+    if (keys.has('durationSec')) patch.durationSec = Math.min(120, Math.max(1, Number(draft.durationSec) || 1))
+    if (keys.has('camera')) patch.camera = draft.camera
+    if (keys.has('action')) patch.action = draft.action
+    if (keys.has('dialogue')) patch.dialogue = draft.dialogue
+    if (keys.has('prompt')) patch.prompt = draft.prompt
+    if (keys.has('negative')) patch.negative = draft.negative
+    if (keys.has('status')) patch.status = draft.status
+    return patch
+  }
+
   const save = async () => {
-    await updateShot(shot.id, {
-      durationSec: Math.min(120, Math.max(1, Number(draft.durationSec) || 1)),
-      camera: draft.camera,
-      action: draft.action,
-      dialogue: draft.dialogue,
-      prompt: draft.prompt,
-      negative: draft.negative,
-      status: draft.status,
-    })
-    onClose()
+    try {
+      const patch = buildPatch()
+      if (Object.keys(patch).length) await updateShot(shot.id, patch)
+      dirtyKeysRef.current.clear()
+      onClose()
+    } catch (e) {
+      toast((e as Error).message || t('common.saveFailed'), 'error')
+    }
   }
 
   const generate = async (kind: GenerationKind) => {
@@ -86,16 +118,12 @@ export function ShotEditor({
     const ctrl = new AbortController()
     runCtrl.current = ctrl
     try {
-      // 先把当前编辑内容落库，避免生成用的是旧提示词
-      await updateShot(shot.id, {
-        durationSec: Math.min(120, Math.max(1, Number(draft.durationSec) || 1)),
-        camera: draft.camera,
-        action: draft.action,
-        dialogue: draft.dialogue,
-        prompt: draft.prompt,
-        negative: draft.negative,
-        status: draft.status,
-      })
+      // 先把本地改过的字段落库（不覆盖外部已更新的其它字段），避免生成用的是旧提示词
+      const patch = buildPatch()
+      if (Object.keys(patch).length) {
+        await updateShot(shot.id, patch)
+        dirtyKeysRef.current.clear()
+      }
       await runShot(projectId, shot.id, kind, { signal: ctrl.signal })
       setDraft((d) => ({
         ...d,
@@ -144,15 +172,12 @@ export function ShotEditor({
               min={1}
               max={120}
               value={draft.durationSec}
-              onChange={(e) => setDraft({ ...draft, durationSec: Number(e.target.value) || 1 })}
+              onChange={(e) => editDraft({ durationSec: Number(e.target.value) || 1 })}
             />
           </div>
           <div>
             <Label>{t('ui.status')}</Label>
-            <Select
-              value={draft.status}
-              onChange={(e) => setDraft({ ...draft, status: e.target.value as VideoShotStatus })}
-            >
+            <Select value={draft.status} onChange={(e) => editDraft({ status: e.target.value as VideoShotStatus })}>
               {SHOT_STATUS.map((s) => (
                 <option key={s.value} value={s.value}>
                   {t(SHOT_STATUS_KEY[s.value])}
@@ -165,7 +190,7 @@ export function ShotEditor({
           <Label>{t('studio.shot.camera')}</Label>
           <Input
             value={draft.camera}
-            onChange={(e) => setDraft({ ...draft, camera: e.target.value })}
+            onChange={(e) => editDraft({ camera: e.target.value })}
             placeholder={t('studio.shot.cameraPlaceholder')}
           />
         </div>
@@ -173,7 +198,7 @@ export function ShotEditor({
           <Label>{t('studio.shot.action')}</Label>
           <Textarea
             value={draft.action}
-            onChange={(e) => setDraft({ ...draft, action: e.target.value })}
+            onChange={(e) => editDraft({ action: e.target.value })}
             placeholder={t('studio.shot.actionPlaceholder')}
             className="min-h-[80px] resize-y text-[12.5px]"
           />
@@ -182,7 +207,7 @@ export function ShotEditor({
           <Label>{t('studio.shot.dialogue')}</Label>
           <Input
             value={draft.dialogue ?? ''}
-            onChange={(e) => setDraft({ ...draft, dialogue: e.target.value })}
+            onChange={(e) => editDraft({ dialogue: e.target.value })}
             placeholder={t('studio.shot.optional')}
           />
         </div>
@@ -190,7 +215,7 @@ export function ShotEditor({
           <Label>{t('studio.shot.prompt')}</Label>
           <Textarea
             value={draft.prompt}
-            onChange={(e) => setDraft({ ...draft, prompt: e.target.value })}
+            onChange={(e) => editDraft({ prompt: e.target.value })}
             placeholder={t('studio.shot.promptPlaceholder')}
             className="min-h-[140px] resize-y font-mono text-[12px]"
           />
@@ -199,7 +224,7 @@ export function ShotEditor({
           <Label>{t('ui.negativePrompt')}</Label>
           <Textarea
             value={draft.negative ?? ''}
-            onChange={(e) => setDraft({ ...draft, negative: e.target.value })}
+            onChange={(e) => editDraft({ negative: e.target.value })}
             placeholder={t('studio.shot.optional')}
             className="min-h-[60px] resize-y font-mono text-[12px]"
           />

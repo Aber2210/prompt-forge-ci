@@ -1434,22 +1434,32 @@ async function main() {
   })
 
   await runCheck('TTL：job 过期后状态/资产端点 404（惰性清理）', async () => {
-    const tiny = await startExtraBridge({ jobTtlMs: 250 })
-    const r = await postGenerate(tiny.base, makeReq({ requestId: 'ttl_done', shot: { prompt: 'DONE_NOW ttl' } }), {
-      key: 'ttl_done',
-    })
-    assert.equal(r.status, 200, r.text)
-    assert.equal(r.body.kind, 'asset')
-    const assetUrl = r.body.asset.url
-    const statusUrl = assetUrl.replace('/promptforge/assets/', '/promptforge/jobs/')
-    const before = await jsonFetch(assetUrl)
-    assert.equal(before.status, 200)
-    await before.arrayBuffer()
-    await sleep(330)
-    const expiredAsset = await getJson(assetUrl)
-    assert.equal(expiredAsset.status, 404)
-    const expiredStatus = await getJson(statusUrl)
-    assert.equal(expiredStatus.status, 404)
+    // 原实现 jobTtlMs: 250 + 仅 sleep(330) 隐含「生成完成时未超 TTL」的墙钟上界假设：
+    // 在 CI 高负载下 POST /generate 本身耗时可达 428ms（run 52912814999 quality-gate 实测），job 在返回前已过期，
+    // 导致 before.status 断言期望 200 实际 404。现改为 60s 充足余量保证生成与未过期读取期间绝不过期，
+    // 过期验证用进程内受控 Date.now 偏移推进（server cleanupExpired 默认参数每次调用 Date.now() 动态读取），
+    // finally 恢复原 Date.now；不推进时钟时 404 断言必失败，因此该用例仍真实验证 TTL 惰性清理而非放宽语义。
+    const tiny = await startExtraBridge({ jobTtlMs: 60_000 })
+    const realNow = Date.now
+    try {
+      const r = await postGenerate(tiny.base, makeReq({ requestId: 'ttl_done', shot: { prompt: 'DONE_NOW ttl' } }), {
+        key: 'ttl_done',
+      })
+      assert.equal(r.status, 200, r.text)
+      assert.equal(r.body.kind, 'asset')
+      const assetUrl = r.body.asset.url
+      const statusUrl = assetUrl.replace('/promptforge/assets/', '/promptforge/jobs/')
+      const before = await jsonFetch(assetUrl)
+      assert.equal(before.status, 200)
+      await before.arrayBuffer()
+      Date.now = () => realNow() + 120_000
+      const expiredAsset = await getJson(assetUrl)
+      assert.equal(expiredAsset.status, 404)
+      const expiredStatus = await getJson(statusUrl)
+      assert.equal(expiredStatus.status, 404)
+    } finally {
+      Date.now = realNow
+    }
   })
 
   /* ---- CLI ---- */

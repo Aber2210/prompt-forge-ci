@@ -288,7 +288,8 @@ describe('merge 同步合并纯逻辑', () => {
       expect(tomb.has('p_equal')).toBe(false)
       expect(tomb.has('p_old_tomb')).toBe(false)
       expect(tomb.get('p_only_tomb')?.deletedAt).toBe(500)
-      expect(stats.deleted).toBe(2)
+      // M-069：本次只有 p_deleted 一行现存实体被墓碑抑制（p_only_tomb 无实体不删除行）；历史墓碑总数不计入 deleted
+      expect(stats.deleted).toBe(1)
       expect(merged.tombstones).toHaveLength(2)
     })
 

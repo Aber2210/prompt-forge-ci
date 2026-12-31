@@ -10,10 +10,10 @@
  * - 不自动 skipWaiting：只有页面发来 'SKIP_WAITING' 才激活新版本，避免旧页面与新资源错配。
  * - Tauri 桌面端不注册本 SW（tauri:// / WebView2 协议不适用），由 src/lib/pwa.ts 判定。
  *
- * 发布新版本时递增 VERSION：activate 会清理旧前缀缓存。
+ * VERSION 由构建插件在 dist/sw.js 中注入每次构建唯一值：activate 自动清理旧前缀缓存（源文件保留占位符）。
  */
 
-const VERSION = 'v1'
+const VERSION = '__PF_SW_VERSION__'
 /** 与 src/lib/pwa.ts 的 SW_CACHE_PREFIX 保持一致（tests/pwa.test.ts 会校验） */
 const CACHE_PREFIX = 'pf-shell-'
 /** 壳资源与运行时按需缓存的同源静态资源共用这一个版本化缓存 */

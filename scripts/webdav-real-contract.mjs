@@ -155,7 +155,7 @@ try {
     }
     check(
       'testConnection 通过（MKCOL 创建测试目录、PROPFIND 列目录、探测文件写入并清理）',
-      !!conn && conn.ok === true && conn.dir === buildUrl(cfg) && conn.entries >= 1,
+      !!conn && conn.ok === true && conn.dir === buildUrl(cfg) && conn.entries === 0,
       connErr ? errOf(connErr) : `ok=${conn?.ok} entries=${conn?.entries} dirMatch=${conn?.dir === buildUrl(cfg)}`,
     )
     if (!conn) throw connErr ?? new Error('testConnection 未返回结果')

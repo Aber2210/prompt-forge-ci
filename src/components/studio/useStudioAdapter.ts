@@ -64,12 +64,13 @@ export function useStudioAdapter<
 
   const set = <K extends keyof TIr>(k: K, v: TIr[K]) => setIr((s) => ({ ...s, [k]: v }))
 
-  const candidates = useMemo(() => opts.platformsFor(ir.mode), [ir.mode])
+  const { platformsFor, adapt, adaptAll } = opts
+  const candidates = useMemo(() => platformsFor(ir.mode), [ir.mode, platformsFor])
   // 切换模式时若当前平台不支持新模式，活动平台回退到第一个支持的
   const activeId = candidates.some((p) => p.id === platformId) ? platformId : candidates[0]?.id
-  const output = useMemo(() => (activeId ? opts.adapt(activeId, ir) : null), [activeId, ir])
+  const output = useMemo(() => (activeId ? adapt(activeId, ir) : null), [activeId, ir, adapt])
   const platform = candidates.find((p) => p.id === activeId)
-  const allOutputs = useMemo(() => (compare ? opts.adaptAll(ir) : []), [compare, ir])
+  const allOutputs = useMemo(() => (compare ? adaptAll(ir) : []), [compare, ir, adaptAll])
   const importablePrompts = useMemo(
     () => opts.prompts.filter((p) => opts.sourceTypes.includes(p.type)).slice(0, 200),
     [opts.prompts, opts.sourceTypes],

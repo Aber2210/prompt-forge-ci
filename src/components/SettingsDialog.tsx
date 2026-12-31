@@ -14,7 +14,7 @@ import type { ProxyMode } from '../lib/importers.ts'
 import { HAS_NATIVE_HTTP } from '../lib/http.ts'
 import { seedIfEmpty } from '../lib/db.ts'
 import { APP_VERSION } from '../lib/diagnostics.ts'
-import { IS_TAURI } from '../lib/platform.ts'
+import { IS_TAURI, getDataDirInfo } from '../lib/platform.ts'
 import { checkForUpdates } from '../lib/updater.ts'
 import type { UpdateInfo, UpdateProgress } from '../lib/updater.ts'
 
@@ -233,9 +233,26 @@ type UpdateState =
 function UpdateSection() {
   const { t } = useI18n()
   const [state, setState] = useState<UpdateState>({ kind: 'idle' })
+  const [canAutoUpdate, setCanAutoUpdate] = useState<boolean | null>(null)
   const busy = state.kind === 'checking' || state.kind === 'installing'
 
+  useEffect(() => {
+    if (!IS_TAURI) return
+    let alive = true
+    getDataDirInfo()
+      .then((info) => {
+        if (alive) setCanAutoUpdate(info ? info.canAutoUpdate !== false : true)
+      })
+      .catch(() => {
+        if (alive) setCanAutoUpdate(true)
+      })
+    return () => {
+      alive = false
+    }
+  }, [])
+
   const check = () => {
+    if (IS_TAURI && canAutoUpdate === false) return
     setState({ kind: 'checking' })
     void checkForUpdates().then((res) => {
       if (res.status === 'update') setState({ kind: 'available', update: res.update })
@@ -270,17 +287,23 @@ function UpdateSection() {
           <div className="text-[13px] font-medium">{t('settings.update.title')}</div>
           <div className="mt-0.5 text-[11.5px] text-fg-muted">PromptForge v{APP_VERSION}</div>
         </div>
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={!IS_TAURI || busy}
-          onClick={check}
-          title={IS_TAURI ? undefined : t('settings.update.desktopOnlyTitle')}
-        >
-          {state.kind === 'checking' ? t('settings.update.checking') : t('settings.update.check')}
-        </Button>
+        {!(IS_TAURI && canAutoUpdate === false) && (
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={!IS_TAURI || busy}
+            onClick={check}
+            title={IS_TAURI ? undefined : t('settings.update.desktopOnlyTitle')}
+          >
+            {state.kind === 'checking' ? t('settings.update.checking') : t('settings.update.check')}
+          </Button>
+        )}
       </div>
       {!IS_TAURI && <div className="mt-1.5 text-[11px] text-fg-subtle">{t('settings.update.desktopOnlyHint')}</div>}
+      <div className="mt-1.5 text-[11px] leading-relaxed text-warn">{t('settings.update.channelNotice')}</div>
+      {IS_TAURI && canAutoUpdate === false && (
+        <div className="mt-1.5 text-[11.5px] leading-relaxed text-warn">{t('settings.update.manualOnlyNotice')}</div>
+      )}
       {state.kind === 'latest' && <div className="mt-2 text-[11.5px] text-ok">{t('settings.update.latest')}</div>}
       {state.kind === 'error' && <div className="mt-2 break-words text-[11.5px] text-danger">{state.message}</div>}
       {state.kind === 'available' && (
@@ -301,9 +324,11 @@ function UpdateSection() {
               {notesPreview}
             </div>
           )}
-          <Button size="sm" variant="primary" className="mt-2" onClick={() => install(state.update)}>
-            {t('settings.update.install')}
-          </Button>
+          {canAutoUpdate !== false && (
+            <Button size="sm" variant="primary" className="mt-2" onClick={() => install(state.update)}>
+              {t('settings.update.install')}
+            </Button>
+          )}
         </div>
       )}
       {state.kind === 'installing' && (

@@ -3,16 +3,49 @@
 
 mod assembly;
 mod http_fetch;
+mod ipc_payload;
+mod native_confirm;
 mod net_guard;
 mod secret_vault;
 mod secrets;
 mod single_instance;
 mod stream_fetch;
 
-use secrets::{portable_data_dir, redact_secrets};
+use secrets::{app_data_dir, portable_data_dir, redact_secrets};
 
 // 与 TS src/lib/limits.ts 的 MAX_SYNC_BODY_BYTES 保持一致（scripts/check-versions.mjs 校验）
 const MAX_SYNC_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// 是否允许应用内自动安装更新（PM-12 / LR-40）：
+/// Windows 下只有存在 NSIS 卸载器（exe 同级 uninstall.exe）的 NSIS 安装版允许 NSIS 自动安装；
+/// 裸绿色 exe 即便同级可写 data/（isPortable=true 只是存储模式标记）也禁止应用内覆盖安装。
+/// 非 Windows 桌面端（macOS .app / Linux AppImage）由各自 updater 机制处理，允许。
+fn in_app_updater_allowed_for(os_name: &str, nsis_uninstaller_present: bool) -> bool {
+    if os_name == "windows" {
+        nsis_uninstaller_present
+    } else {
+        true
+    }
+}
+
+/// 只读查询当前应用数据目录与便携/回退状态（PM-30：界面可见，避免便携回退无提示被误判丢库）。
+#[tauri::command]
+fn pf_data_dir_info() -> serde_json::Value {
+    let dir = app_data_dir();
+    let is_portable = portable_data_dir().is_some();
+    let nsis_uninstaller_present = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("uninstall.exe").is_file()))
+        .unwrap_or(false);
+    let can_auto_update =
+        in_app_updater_allowed_for(std::env::consts::OS, nsis_uninstaller_present);
+    serde_json::json!({
+        "path": dir.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+        "isPortable": is_portable,
+        "isFallback": !is_portable,
+        "canAutoUpdate": can_auto_update,
+    })
+}
 
 fn main() {
     // 单实例保护：同一用户会话已有 PromptForge 在运行时直接退出，
@@ -21,7 +54,7 @@ fn main() {
         return;
     }
 
-    let data_dir = portable_data_dir();
+    let data_dir = app_data_dir();
 
     // Rust 崩溃捕获：panic 写 crash.log 到 data 目录（绿色版数据跟随程序），
     // 与前端诊断日志一起供用户导出排查。不自动上报，仅本地落盘。
@@ -41,10 +74,7 @@ fn main() {
         // panic 载荷里可能带出 URL（含 userinfo）或请求头值，落盘前统一脱敏
         let payload = redact_secrets(&payload);
         // 数据目录可能不可写（只读介质），失败静默，崩溃日志是尽力而为
-        if let Some(d) = std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|p| p.join("data")))
-        {
+        if let Some(d) = app_data_dir() {
             if let Ok(mut f) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -80,7 +110,8 @@ fn main() {
             assembly::pf_ffmpeg_probe,
             assembly::pf_assembly_upload,
             assembly::pf_assembly_run,
-            assembly::pf_assembly_cancel
+            assembly::pf_assembly_cancel,
+            pf_data_dir_info
         ])
         .setup(move |app| {
             // 窗口在 setup 里手动创建，而不是写在 tauri.conf.json 的 app.windows 里：
@@ -173,7 +204,8 @@ mod tests {
         assert_eq!(ips.len(), 1);
         assert_eq!(ips[0], "8.8.8.8".parse::<IpAddr>().unwrap());
         // 放行主机（私网 IP）：返回解析出的私网 IP
-        let priv_ips = check_target(&u("http://192.168.1.10:5006/"), Some("192.168.1.10")).unwrap();
+        let priv_ips =
+            check_target(&u("http://192.168.1.10:5006/"), Some("192.168.1.10:5006")).unwrap();
         assert_eq!(priv_ips.len(), 1);
         assert_eq!(priv_ips[0], "192.168.1.10".parse::<IpAddr>().unwrap());
         // 被拦截的目标不返回 IP
@@ -182,10 +214,12 @@ mod tests {
 
     #[test]
     fn allow_private_host_relaxes_only_matching_host() {
+        // DEV-05：同主机不同端口不再连带豁免
+        assert!(check_target(&u("http://192.168.1.10:9199/"), Some("192.168.1.10:5006")).is_err());
         // 放行主机（NAS 的私网 IP）：私网地址可访问
-        assert!(check_target(&u("http://192.168.1.10:5006/"), Some("192.168.1.10")).is_ok());
+        assert!(check_target(&u("http://192.168.1.10:5006/"), Some("192.168.1.10:5006")).is_ok());
         // 公网 WebDAV 主机（如坚果云）也能解析到公网地址，不能因开启内网放行而全部失败
-        assert!(check_target(&u("http://1.1.1.1/dav/"), Some("1.1.1.1")).is_ok());
+        assert!(check_target(&u("http://1.1.1.1/dav/"), Some("1.1.1.1:80")).is_ok());
         // 被禁止类别即使主机命中白名单也拒绝（云元数据/共享地址空间/基准测试网段）
         for ip in [
             "169.254.169.254",
@@ -196,7 +230,7 @@ mod tests {
         ] {
             let url = u(&format!("http://{ip}/"));
             assert!(
-                check_target(&url, Some(ip)).is_err(),
+                check_target(&url, Some(&format!("{ip}:80"))).is_err(),
                 "{ip} 命中白名单也不得放行"
             );
         }
@@ -210,7 +244,7 @@ mod tests {
             &"169.254.169.254".parse::<IpAddr>().unwrap()
         ));
         // 环回也可放行（本机 WebDAV 测试场景）；localhost 无需外部 DNS，测试环境可靠
-        assert!(check_target(&u("http://localhost:8787/"), Some("localhost")).is_ok());
+        assert!(check_target(&u("http://localhost:8787/"), Some("localhost:8787")).is_ok());
         // 主机不匹配：即使传了放行主机，其它私网/环回/元数据地址仍被拦截（重定向链 SSRF 收敛）
         for t in [
             "http://127.0.0.1:8787/",
@@ -220,8 +254,8 @@ mod tests {
             "http://localhost/",
         ] {
             assert!(
-                check_target(&u(t), Some("192.168.1.10")).is_err(),
-                "{t} 应被拦截（主机不匹配）"
+                check_target(&u(t), Some("192.168.1.10:5006")).is_err(),
+                "{t} 应被拦截（主机或端口不匹配）"
             );
         }
     }
@@ -235,7 +269,7 @@ mod tests {
             "javascript:alert(1)",
         ] {
             assert!(
-                check_target(&u(t), Some("example.com")).is_err(),
+                check_target(&u(t), Some("example.com:443")).is_err(),
                 "{t} 协议应被拒绝"
             );
         }
@@ -376,8 +410,10 @@ mod tests {
 
     #[test]
     fn confirm_message_lists_hosts_and_defaults_to_no() {
-        let msg =
-            crate::net_guard::confirm_message(&["nas.lan".to_string(), "192.168.1.10".to_string()]);
+        let msg = crate::net_guard::confirm_message(&[
+            "nas.lan:5005".to_string(),
+            "192.168.1.10:8080".to_string(),
+        ]);
         assert!(msg.contains("nas.lan"), "{msg}");
         assert!(msg.contains("192.168.1.10"), "{msg}");
         assert!(msg.contains("「否」"), "{msg}");
@@ -388,12 +424,23 @@ mod tests {
     fn global_allowlist_is_the_only_source_of_private_permission() {
         let _lock = crate::net_guard::allowlist_test_lock();
         let u = |s: &str| reqwest::Url::parse(s).unwrap();
-        // 大小写与尾点归一
-        set_allowed_private_hosts(vec!["NAS.LAN.".to_string(), "   ".to_string()]);
+        // 大小写与尾点归一（仅登记 host:port 精确项）
+        set_allowed_private_hosts(vec![
+            "NAS.LAN.:80".to_string(),
+            "127.0.0.1:8189".to_string(),
+            "   ".to_string(),
+            "barehost.lan".to_string(), // 无端口裸主机拒绝入库
+        ]);
         assert_eq!(
             allowed_host_for(&u("http://nas.lan/dav/")),
-            Some("nas.lan".to_string())
+            Some("nas.lan:80".to_string())
         );
+        assert_eq!(
+            allowed_host_for(&u("http://127.0.0.1:8189/x")),
+            Some("127.0.0.1:8189".to_string())
+        );
+        // DEV-05：批准 8189 不豁免同主机其它端口
+        assert_eq!(allowed_host_for(&u("http://127.0.0.1:9199/")), None);
         // 未登记主机不因 URL 形态而放行
         assert_eq!(allowed_host_for(&u("http://192.168.1.10/dav/")), None);
         // 清空后立即失效
@@ -474,5 +521,82 @@ mod tests {
         let again = crate::single_instance::try_lock_path(&path).expect("释放后应可重新获取");
         drop(again);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod n99_data_dir_tests {
+    #[test]
+    fn n99_platform_standard_dir_rules_cover_windows_macos_linux() {
+        use std::path::Path;
+        let la = Some(Path::new("C:\\Users\\u\\AppData\\Local"));
+        let xdg = Some(Path::new("/tmp/xdg"));
+        let home = Some(Path::new("/home/u"));
+
+        let win = super::secrets::resolve_platform_data_dir("windows", la, xdg, home).unwrap();
+        assert!(win.ends_with("com.promptforge.desktop"));
+
+        let mac = super::secrets::resolve_platform_data_dir("macos", la, xdg, home).unwrap();
+        assert!(mac.ends_with("com.promptforge.desktop"));
+        let mac_s = mac.to_string_lossy().replace('\\', "/");
+        assert!(
+            mac_s.contains("Library/Application Support/com.promptforge.desktop"),
+            "{mac_s}"
+        );
+        assert!(
+            !mac_s.contains("MacOS/data") && !mac_s.contains(".app/"),
+            "{mac_s}"
+        );
+
+        let lin_xdg = super::secrets::resolve_platform_data_dir("linux", la, xdg, home).unwrap();
+        assert!(lin_xdg
+            .to_string_lossy()
+            .replace('\\', "/")
+            .ends_with("xdg/com.promptforge.desktop"));
+
+        let lin_no_xdg =
+            super::secrets::resolve_platform_data_dir("linux", None, None, home).unwrap();
+        assert!(lin_no_xdg
+            .to_string_lossy()
+            .replace('\\', "/")
+            .ends_with(".local/share/com.promptforge.desktop"));
+
+        assert!(super::secrets::resolve_platform_data_dir("macos", None, None, None).is_none());
+    }
+
+    #[test]
+    fn n99_app_data_dir_and_pf_data_dir_info_consistent() {
+        let dir = super::secrets::app_data_dir().expect("统一应用数据根应可解析");
+        assert!(dir.is_dir());
+        let info = super::pf_data_dir_info();
+        assert_eq!(
+            info.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+            dir.to_string_lossy()
+        );
+        assert!(info.get("isPortable").is_some_and(|v| v.is_boolean()));
+        assert!(info.get("isFallback").is_some_and(|v| v.is_boolean()));
+        #[cfg(not(windows))]
+        assert!(
+            super::secrets::portable_data_dir().is_none(),
+            "非 Windows 不写便携 data/"
+        );
+    }
+}
+
+#[cfg(test)]
+mod n103_updater_guard_tests {
+    #[test]
+    fn n103_in_app_updater_guard_separates_nsis_from_raw_portable() {
+        assert!(!super::in_app_updater_allowed_for("windows", false));
+        assert!(super::in_app_updater_allowed_for("windows", true));
+        assert!(super::in_app_updater_allowed_for("macos", false));
+        assert!(super::in_app_updater_allowed_for("linux", false));
+    }
+
+    #[test]
+    fn n103_pf_data_dir_info_exposes_boolean_can_auto_update() {
+        let info = super::pf_data_dir_info();
+        assert!(info.get("canAutoUpdate").is_some_and(|v| v.is_boolean()));
+        assert!(info.get("isPortable").is_some_and(|v| v.is_boolean()));
     }
 }

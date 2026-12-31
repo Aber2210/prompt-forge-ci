@@ -1,8 +1,17 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Plus, RefreshCw, Trash2, Pencil, Database, Loader2, AlertCircle } from 'lucide-react'
 import type { Group, Source, SourceFormat } from '../lib/types.ts'
 import { cn, formatCount, relativeTime } from '../lib/utils.ts'
-import { addSource, deleteSource, syncSource, updateSource } from '../lib/actions.ts'
+import {
+  addSource,
+  deleteSource,
+  getSourcePolicySettings,
+  renderSourceSyncMessage,
+  saveSourcePolicySettings,
+  syncSource,
+  updateSource,
+  type SourcePolicySettings,
+} from '../lib/actions.ts'
 import { openFromStorage } from '../lib/secrets.ts'
 import { HAS_SECRET_VAULT } from '../lib/secret-vault.ts'
 import { resolveSourceHeaders } from '../lib/organize-actions.ts'
@@ -23,8 +32,29 @@ const FORMATS: SourceFormat[] = ['auto', 'json', 'jsonl', 'csv', 'markdown', 'ya
 export function SourcesDialog({ open, onClose, sources, groups }: Props) {
   const toast = useUI((s) => s.toast)
   const { choose, node: dialogNode } = useConfirm()
-  const { t } = useI18n()
+  const { t, lang } = useI18n()
   const [busy, setBusy] = useState<string | null>(null)
+  const [policy, setPolicy] = useState<SourcePolicySettings | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    let alive = true
+    void getSourcePolicySettings()
+      .then((p) => {
+        if (alive) setPolicy(p)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [open])
+
+  const updatePolicy = async (patch: Parameters<typeof saveSourcePolicySettings>[0]) => {
+    const next = await saveSourcePolicySettings(patch)
+    setPolicy(next)
+    toast(t('common.saved'))
+  }
+  const [syncAllBusy, setSyncAllBusy] = useState(false)
   const [editing, setEditing] = useState<Source | null>(null)
   const [adding, setAdding] = useState(false)
   const [draft, setDraft] = useState<Partial<Source> & { clearHeaders?: boolean }>({
@@ -83,17 +113,27 @@ export function SourcesDialog({ open, onClose, sources, groups }: Props) {
   }
 
   const syncAll = async () => {
+    if (syncAllBusy) return
     const targets = sources.filter((x) => x.enabled)
+    setSyncAllBusy(true)
     const failed: string[] = []
-    for (const s of targets) {
-      setBusy(s.id)
-      try {
-        await syncSource(s.id)
-      } catch {
-        failed.push(s.name)
+    // 相互独立的源有界并发（3 路）下载，替代逐个串行 await；单源 toast 传 silent 抑制，末尾只弹一次汇总（M-041）
+    let cursor = 0
+    const worker = async () => {
+      while (cursor < targets.length) {
+        const s = targets[cursor++]
+        try {
+          await syncSource(s.id, { silent: true })
+        } catch {
+          failed.push(s.name)
+        }
       }
     }
-    setBusy(null)
+    try {
+      await Promise.all(Array.from({ length: Math.min(3, targets.length) }, () => worker()))
+    } finally {
+      setSyncAllBusy(false)
+    }
     // 逐源收集结果：以前无论成败都提示「全部同步完成」，失败会被这条 toast 掩盖
     if (failed.length) {
       toast(
@@ -112,24 +152,27 @@ export function SourcesDialog({ open, onClose, sources, groups }: Props) {
   const Form = (
     <div className="grid grid-cols-2 gap-3 rounded-xl border border-border p-3">
       <div>
-        <Label>{t('sources.form.name')}</Label>
+        <Label htmlFor="source-form-name">{t('sources.form.name')}</Label>
         <Input
+          id="source-form-name"
           value={draft.name ?? ''}
           onChange={(e) => setDraft({ ...draft, name: e.target.value })}
           placeholder={t('sources.form.namePlaceholder')}
         />
       </div>
       <div>
-        <Label>{t('sources.form.url')}</Label>
+        <Label htmlFor="source-form-url">{t('sources.form.url')}</Label>
         <Input
+          id="source-form-url"
           value={draft.url ?? ''}
           onChange={(e) => setDraft({ ...draft, url: e.target.value })}
           placeholder="https://…"
         />
       </div>
       <div>
-        <Label>{t('common.format')}</Label>
+        <Label htmlFor="source-form-format">{t('common.format')}</Label>
         <Select
+          id="source-form-format"
           value={draft.format ?? 'auto'}
           onChange={(e) => setDraft({ ...draft, format: e.target.value as SourceFormat })}
           className="w-full"
@@ -142,8 +185,9 @@ export function SourcesDialog({ open, onClose, sources, groups }: Props) {
         </Select>
       </div>
       <div>
-        <Label>{t('sources.form.group')}</Label>
+        <Label htmlFor="source-form-group">{t('sources.form.group')}</Label>
         <Select
+          id="source-form-group"
           value={draft.groupId ?? ''}
           onChange={(e) => setDraft({ ...draft, groupId: e.target.value || null })}
           className="w-full"
@@ -208,14 +252,52 @@ export function SourcesDialog({ open, onClose, sources, groups }: Props) {
         <Button variant="primary" size="sm" onClick={() => startAdd()}>
           <Plus size={14} /> {t('sources.add')}
         </Button>
-        <Button variant="subtle" size="sm" onClick={() => void syncAll()} disabled={!!busy}>
-          <RefreshCw size={14} className={cn(busy && 'animate-spin')} /> {t('sources.syncAll')}
+        <Button variant="subtle" size="sm" onClick={() => void syncAll()} disabled={!!busy || syncAllBusy}>
+          <RefreshCw size={14} className={cn((busy || syncAllBusy) && 'animate-spin')} /> {t('sources.syncAll')}
         </Button>
         <span className="ml-auto text-[12px] text-fg-subtle">{t('sources.subtitle')}</span>
       </div>
 
       {adding && Form}
       {editing && Form}
+
+      {policy && !adding && !editing && (
+        <div className="mb-3 space-y-2 rounded-xl border border-border bg-surface-2/60 p-3 text-[12px] text-fg-muted">
+          <div className="flex flex-wrap items-center gap-3">
+            <Checkbox
+              checked={policy.autoSyncEnabled}
+              onChange={(v) => void updatePolicy({ autoSyncEnabled: v })}
+              aria-label={t('sources.policy.autoSyncLabel')}
+            />
+            <span>{t('sources.policy.autoSyncLabel')}</span>
+            <Label htmlFor="source-auto-sync-interval" className="mb-0 ml-2 normal-case">
+              {t('sources.policy.intervalLabel')}
+            </Label>
+            <Select
+              id="source-auto-sync-interval"
+              className="w-auto"
+              value={policy.autoSyncIntervalMin}
+              disabled={!policy.autoSyncEnabled}
+              onChange={(e) => void updatePolicy({ autoSyncIntervalMin: Number(e.target.value) })}
+            >
+              {[5, 15, 30, 60, 180].map((m) => (
+                <option key={m} value={m}>
+                  {t('sources.policy.intervalMinutes', { min: m })}
+                </option>
+              ))}
+            </Select>
+          </div>
+          <div className="flex items-center gap-2">
+            <Checkbox
+              checked={policy.pruneMissingToTrash}
+              onChange={(v) => void updatePolicy({ pruneMissingToTrash: v })}
+              aria-label={t('sources.policy.pruneLabel')}
+            />
+            <span>{t('sources.policy.pruneLabel')}</span>
+          </div>
+          <div className="text-[11px] text-fg-subtle">{t('sources.policy.hint')}</div>
+        </div>
+      )}
 
       <div className="space-y-2">
         {sources.map((s) => (
@@ -249,7 +331,7 @@ export function SourcesDialog({ open, onClose, sources, groups }: Props) {
                       className={cn('inline-flex items-center gap-1', s.lastSyncStatus === 'error' && 'text-danger')}
                     >
                       {s.lastSyncStatus === 'error' && <AlertCircle size={11} />}
-                      {s.lastSyncMessage}
+                      {renderSourceSyncMessage(s, t, lang)}
                     </span>
                   )}
                 </div>

@@ -10,7 +10,7 @@ import {
   type SafetyStatus,
 } from '../lib/persistence.ts'
 import { getLastMaintenanceAt, getRetention, type RetentionSettings } from '../lib/maintenance.ts'
-import { IS_TAURI } from '../lib/platform.ts'
+import { getDataDirInfo, IS_TAURI, type DataDirInfo } from '../lib/platform.ts'
 import { Button } from './ui.tsx'
 import { AutoSnapshotSection } from './safety/AutoSnapshotSection.tsx'
 import { DiagnosticsSection } from './safety/DiagnosticsSection.tsx'
@@ -30,15 +30,18 @@ export function SafetyPanel() {
   const [msg, setMsg] = useState<SafetyMessage | null>(null)
   const [ret, setRet] = useState<RetentionSettings | null>(null)
   const [lastClean, setLastClean] = useState(0)
+  const [dataDirInfo, setDataDirInfo] = useState<DataDirInfo | null>(null)
 
   const refresh = useCallback(async () => {
-    const [s, list, r, at] = await Promise.all([
+    const [s, list, r, at, dd] = await Promise.all([
       getSafetyStatus(),
       listOpfsSnapshots(),
       getRetention(),
       getLastMaintenanceAt(),
+      getDataDirInfo(),
     ])
     setSt(s)
+    setDataDirInfo(dd)
     setSnaps(list)
     setRet(r)
     setLastClean(at)
@@ -61,6 +64,24 @@ export function SafetyPanel() {
 
   return (
     <div className="space-y-3">
+      {/* 桌面端当前数据目录可见（PM-30）：回退/便携位置一目了然，避免误判数据丢失 */}
+      {dataDirInfo && (
+        <div className="rounded-lg border border-border bg-surface-2 p-3 text-[12px] leading-relaxed">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-medium text-fg">{t('safety.dataDir.title')}</span>
+            <span className="text-[11px] text-fg-subtle">
+              {dataDirInfo.isPortable ? t('safety.dataDir.modePortable') : t('safety.dataDir.modeStandard')}
+            </span>
+          </div>
+          <div className="mt-1 break-all rounded bg-surface px-2 py-1 font-mono text-[11px] text-fg-muted select-all">
+            {dataDirInfo.path}
+          </div>
+          {dataDirInfo.isFallback && (
+            <div className="mt-1 text-[11px] text-warn">{t('safety.dataDir.fallbackHint')}</div>
+          )}
+        </div>
+      )}
+
       {/* 一键开启推荐保护 */}
       <div className="flex items-center gap-2.5 rounded-lg border border-accent/40 bg-accent/10 p-3">
         <ShieldCheck size={16} className="shrink-0 text-accent" />

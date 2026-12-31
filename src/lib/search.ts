@@ -149,14 +149,19 @@ export class SearchEngine {
   }
 
   upsertMany(ps: Prompt[]) {
+    let changed = false
     for (const p of ps) {
+      if (this.promptRefs.get(p.id) === p && this.docs.has(p.id)) continue
       const d = toDoc(p)
+      const sig = SearchEngine.sigOf(d)
       this.promptRefs.set(p.id, p)
+      if (this.sig.get(p.id) === sig && this.docs.has(p.id)) continue
       this.docs.set(p.id, d)
-      this.sig.set(p.id, SearchEngine.sigOf(d))
+      this.sig.set(p.id, sig)
       this.markDirty(p.id)
+      changed = true
     }
-    if (ps.length) void this.applyPending()
+    if (changed) void this.applyPending()
   }
 
   remove(id: string) {
@@ -166,6 +171,23 @@ export class SearchEngine {
     this.dirty.delete(id)
     this.dropped.add(id)
     void this.applyPending()
+  }
+
+  /** 批量删除并只做一次 applyPending/notify（供 DB complete 批量钩子使用） */
+  removeMany(ids: string[]) {
+    let changed = false
+    for (const id of ids) {
+      const had = this.docs.has(id) || this.indexed.has(id)
+      this.promptRefs.delete(id)
+      this.docs.delete(id)
+      this.sig.delete(id)
+      this.dirty.delete(id)
+      if (had) {
+        this.dropped.add(id)
+        changed = true
+      }
+    }
+    if (changed) void this.applyPending()
   }
 
   private markDirty(id: string) {
@@ -320,8 +342,8 @@ export function createFilterContext(opts: FilterOptions): FilterContext {
   const q = parseQuery(opts.query)
   // 召回：无 OR 时整串 AND（与旧行为一致）；有 OR 时逐组 OR、组间交集，分数求和
   let scores: Map<string, number> | null = null
+  const hasOr = q.termGroups.some((g) => g.length > 1)
   if (q.termGroups.length) {
-    const hasOr = q.termGroups.some((g) => g.length > 1)
     if (!hasOr) {
       scores = engine.searchScores(q.text)
     } else {
@@ -389,12 +411,14 @@ export function createFilterContext(opts: FilterOptions): FilterContext {
       if (!groupNeedles.some((x) => name.includes(x))) return false
     }
     if (scores && !scores.has(p.id)) return false
-    if (q.notTerms.length) {
-      // 与召回字段对齐（toDoc 同款：chat 的 messages 折进 content，含 negative）。
-      // 原来只查 title/description/content/tags——chat 正文正向能搜到、排除却不生效
+    if (q.notTerms.length || (!hasOr && q.phrases.length)) {
+      // 与召回字段对齐（toDoc 同款含 notes/model/negative/messages）：排除词漏 notes/model 会漏排除（F-23）
       const d = toDoc(p)
-      const hay = `${d.title}\n${d.content}\n${d.description}\n${d.tags}\n${d.negative}`.toLowerCase()
+      const hay =
+        `${d.title}\n${d.content}\n${d.description}\n${d.tags}\n${d.negative}\n${d.notes}\n${d.model}`.toLowerCase()
       if (q.notTerms.some((n) => hay.includes(n))) return false
+      // 引号精确短语：要求按原词序连续相邻命中，拒绝逆序/隔词文档（F-22；OR 组由分数并集召回）
+      if (!hasOr && q.phrases.some((ph) => !hay.includes(ph))) return false
     }
     return true
   }

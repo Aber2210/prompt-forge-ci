@@ -8,6 +8,7 @@ import { uid } from './utils.ts'
 import { getDeviceIdSync } from './device.ts'
 import { getLang, translate } from './i18n.ts'
 import { pushUndo, removeUndo, toast, type UndoEvent } from './uibridge.ts'
+import { removeTombstonesFromTable, tombKey, tombRawId, writeTombstonesToTable } from './tombstones.ts'
 
 /**
  * 提交一次变更：只广播增量给 UI 层。
@@ -52,6 +53,7 @@ export function pushUndoToast(
   extra?: {
     versions?: PromptVersion[]
     tombstoneIds?: string[]
+    tombstoneRefs?: { kind: EntityKind; id: string }[]
     runPresets?: Record<string, unknown>[]
     groups?: Group[]
     tagMutated?: Prompt[]
@@ -62,6 +64,7 @@ export function pushUndoToast(
     extra?.tagMutated?.length ||
     extra?.groups?.length ||
     extra?.tombstoneIds?.length ||
+    extra?.tombstoneRefs?.length ||
     extra?.runPresets?.length,
   )
   if (!before.length && !hasExtra) return
@@ -77,21 +80,45 @@ export function pushUndoToast(
 
 /** 撤销一次变更：回写修改前快照（含被彻底删除的行与版本），并清掉该操作的删除墓碑 */
 export async function undoEvent(ev: UndoEvent) {
-  if (ev.before.length) await db.prompts.bulkPut(ev.before)
-  if (ev.versions?.length) await db.versions.bulkPut(ev.versions)
-  if (ev.tombstoneIds?.length) await db.tombstones.bulkDelete(ev.tombstoneIds)
-  // 还原 runPresets 设置键（deleteForever 删掉的试跑预设）
-  if (ev.runPresets?.length) {
-    for (const rp of ev.runPresets) {
-      const key = String(rp.key)
-      await db.settings.put({ key, value: rp.value })
-    }
-  }
-  // 还原分组行（deleteGroup 删掉的分组）
-  if (ev.groups?.length) await db.groups.bulkPut(ev.groups)
-  // 还原标签变更（deleteTag/renameTag 改写的条目）
-  if (ev.tagMutated?.length) await db.prompts.bulkPut(ev.tagMutated)
-  commit([...ev.before, ...(ev.tagMutated ?? [])])
+  const now = Date.now()
+  const isDeleteUndo = Boolean(ev.tombstoneRefs?.length || ev.tombstoneIds?.length)
+  const refKeys = new Set((ev.tombstoneRefs ?? []).map((r) => tombKey(r.kind, r.id)))
+  // DEV-08：撤销恢复行与清本地墓碑放进同一事务；恢复行 updatedAt 提升到 now（且超过被删墓碑 deletedAt），
+  // 防止对端仍残留旧墓碑（deletedAt > 旧 updatedAt）在下次 mergeBundles 时把恢复行再次删掉。
+  const result = await db.transaction(
+    'rw',
+    [db.prompts, db.versions, db.tombstones, db.settings, db.groups],
+    async () => {
+      let maxRemovedTombAt = 0
+      if (refKeys.size) {
+        const tombs = await db.tombstones.toArray()
+        for (const t of tombs) {
+          if (refKeys.has(tombKey(t.kind, tombRawId(t)))) maxRemovedTombAt = Math.max(maxRemovedTombAt, t.deletedAt)
+        }
+      }
+      const floorTs = Math.max(now, maxRemovedTombAt + 1)
+      const restoreBefore = isDeleteUndo
+        ? ev.before.map((b) => ({ ...b, updatedAt: Math.max(b.updatedAt ?? 0, floorTs) }))
+        : ev.before
+
+      if (restoreBefore.length) await db.prompts.bulkPut(restoreBefore)
+      if (ev.versions?.length) await db.versions.bulkPut(ev.versions)
+      if (ev.tombstoneRefs?.length) {
+        await removeTombstonesFromTable(db.tombstones, ev.tombstoneRefs)
+      } else if (ev.tombstoneIds?.length) {
+        await db.tombstones.bulkDelete(ev.tombstoneIds)
+      }
+      if (ev.runPresets?.length) {
+        for (const rp of ev.runPresets) {
+          await db.settings.put({ key: String(rp.key), value: rp.value })
+        }
+      }
+      if (ev.groups?.length) await db.groups.bulkPut(ev.groups)
+      if (ev.tagMutated?.length) await db.prompts.bulkPut(ev.tagMutated)
+      return restoreBefore
+    },
+  )
+  commit([...result, ...(ev.tagMutated ?? [])])
   removeUndo(ev.id)
   toast(translate(getLang(), 'domain.toast.undone'))
 }
@@ -101,5 +128,6 @@ export async function addTombstones(ids: string[], kind: EntityKind) {
   if (!ids.length) return
   const now = Date.now()
   const deviceId = getDeviceIdSync()
-  await db.tombstones.bulkPut(ids.map((id) => ({ id, kind, deletedAt: now, deviceId })))
+  const rows = ids.map((id) => ({ id, kind, deletedAt: now, deviceId }))
+  await db.transaction('rw', db.tombstones, () => writeTombstonesToTable(db.tombstones, rows))
 }

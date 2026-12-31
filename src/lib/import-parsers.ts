@@ -74,9 +74,30 @@ export function detectFormat(text: string, hint?: SourceFormat, url?: string): S
 /** 浅层嵌套深度检查：深嵌套 JSON/YAML（如 [[[[...]]]]）会让 JSON.parse / js-yaml 递归爆栈。
  *  20MB 上限挡总量，这里挡单点深度；解析前先数连续开括号，超过上限直接拒收。 */
 function assertShallowNesting(text: string, maxDepth = 1000): void {
+  // 只统计字符串字面量之外的结构括号（M-059/F-19）：提示词正文里的 {{var}}、代码示例或未闭合括号示例
+  // 都在 JSON 字符串内，不能被当成 JSON 嵌套层级。处理 \" 与 \\ 转义，支持双引号字符串。
   let depth = 0
   let max = 0
-  for (const ch of text) {
+  let inStr = false
+  let escaped = false
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (inStr) {
+      if (escaped) {
+        escaped = false
+        continue
+      }
+      if (ch === '\\') {
+        escaped = true
+        continue
+      }
+      if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') {
+      inStr = true
+      continue
+    }
     if (ch === '[' || ch === '{') {
       depth++
       if (depth > max) {
@@ -173,50 +194,88 @@ function pickChatGptMainPath(mapping: Record<string, unknown>): Record<string, u
     return msg && chatGptRole(msg) && chatGptContent(msg) ? 1 : 0
   }
 
-  let best: string[] = []
-  let bestMsgCount = 0
-  let bestLen = 0
-  const reached = new Set<string>()
-  const starts = roots.slice()
-  for (let si = 0; ; si++) {
-    if (si >= starts.length) {
-      // 所有起点都处理完：若仍有未到达节点（断开的有环子图），取第一个补作起点
-      let orphan: string | undefined
-      for (const id of nodes.keys()) {
-        if (!reached.has(id)) {
-          orphan = id
-          break
-        }
+  // DAG 记忆化最长链 DP（M-060/F-18）：评分 (有效消息数, 节点数) 两项均可加，满足最优子结构，
+  // 每个节点只计算一次后缀最优解，复杂度 O(V + E)，不再枚举 2^k 简单路径（消除菱形汇聚爆炸）。
+  // 只存 bestNext 指针与分数（O(V) 内存），最后沿指针回溯链；迭代后序不递归，visiting 状态截断环边。
+  // 先迭代后序生成 DAG 拓扑顺序（子节点先于父节点入 topo），再按 topo 顺序做纯 DP 松弛：
+  // 每个节点只计算一次，复杂度 O(V + E)；只存 bestNext 指针与分数（O(V) 内存）。
+  const visitOrder: string[] = [...roots]
+  for (const id of nodes.keys()) if (!visitOrder.includes(id)) visitOrder.push(id)
+
+  const ownMsg = (id: string): number => {
+    const n = nodes.get(id)
+    return n ? validMessageCount(n) : 0
+  }
+  const topo: string[] = []
+  const visited = new Set<string>()
+  for (const startId of visitOrder) {
+    if (visited.has(startId)) continue
+    visited.add(startId)
+    const st: { id: string; ci: number }[] = [{ id: startId, ci: 0 }]
+    while (st.length) {
+      const t = st[st.length - 1]
+      const kids = childrenOf.get(t.id) ?? []
+      let pushed = false
+      while (t.ci < kids.length) {
+        const c = kids[t.ci++]
+        if (visited.has(c)) continue
+        visited.add(c)
+        st.push({ id: c, ci: 0 })
+        pushed = true
+        break
       }
-      if (orphan === undefined) break
-      starts.push(orphan)
-    }
-    const start = starts[si]
-    if (reached.has(start)) continue
-    const stack: string[][] = [[start]]
-    while (stack.length) {
-      const chain = stack.pop()!
-      const cur = chain[chain.length - 1]
-      reached.add(cur)
-      const next = (childrenOf.get(cur) ?? []).filter((c) => !chain.includes(c))
-      if (next.length) {
-        // 逆序压栈，使 children 顺序靠前的分支先展开（同分时稳定取先出现的链）
-        for (let i = next.length - 1; i >= 0; i--) stack.push([...chain, next[i]])
-        continue
-      }
-      let msgCount = 0
-      for (const id of chain) {
-        const n = nodes.get(id)
-        if (n && validMessageCount(n)) msgCount++
-      }
-      if (msgCount > bestMsgCount || (msgCount === bestMsgCount && chain.length > bestLen)) {
-        best = chain
-        bestMsgCount = msgCount
-        bestLen = chain.length
+      if (!pushed) {
+        st.pop()
+        topo.push(t.id)
       }
     }
   }
-  if (bestMsgCount === 0) return []
+
+  const bestSuffixScore = new Map<string, [number, number]>()
+  const bestNext = new Map<string, string | null>()
+  for (const id of topo) {
+    const om = ownMsg(id)
+    let bestM = om
+    let bestL = 1
+    let next: string | null = null
+    for (const c of childrenOf.get(id) ?? []) {
+      const cs = bestSuffixScore.get(c)
+      if (!cs) continue // 环边指向尚未入 topo 的祖先：跳过防环
+      const candM = om + cs[0]
+      const candL = 1 + cs[1]
+      if (candM > bestM || (candM === bestM && candL > bestL)) {
+        bestM = candM
+        bestL = candL
+        next = c
+      }
+    }
+    bestSuffixScore.set(id, [bestM, bestL])
+    bestNext.set(id, next)
+  }
+
+  // 全局最优起点（按 visitOrder 起点优先、同分保留先出现者，与旧严格 > 规则一致）
+  let bestStart: string | null = null
+  let bestMsgCount = 0
+  let bestLen = 0
+  for (const id of visitOrder) {
+    const sc = bestSuffixScore.get(id)
+    if (!sc) continue
+    if (!bestStart || sc[0] > bestMsgCount || (sc[0] === bestMsgCount && sc[1] > bestLen)) {
+      bestStart = id
+      bestMsgCount = sc[0]
+      bestLen = sc[1]
+    }
+  }
+  if (bestStart === null || bestMsgCount === 0) return []
+
+  const best: string[] = []
+  const onChain = new Set<string>()
+  let cur: string | null = bestStart
+  while (cur && !onChain.has(cur)) {
+    onChain.add(cur)
+    best.push(cur)
+    cur = bestNext.get(cur) ?? null
+  }
   return best.map((id) => nodes.get(id)).filter((n): n is Record<string, unknown> => !!n)
 }
 
@@ -315,6 +374,10 @@ function parseJson(text: string, sink?: Map<string, string>): RawPrompt[] {
 
 export function fromUnknown(data: unknown, sink?: Map<string, string>): RawPrompt[] {
   if (Array.isArray(data)) {
+    // 先限量检查再 map：绝不在超上限原始数组上全量分配 RawPrompt（M-061）
+    if (data.length > MAX_IMPORT_ITEMS) {
+      throw new Error(`数据包含 ${data.length} 条，超过 ${MAX_IMPORT_ITEMS} 条上限`)
+    }
     return data.map((item) => itemToRaw(item, sink)).filter((x): x is RawPrompt => x !== null)
   }
   if (data && typeof data === 'object') {
@@ -331,24 +394,54 @@ export function fromUnknown(data: unknown, sink?: Map<string, string>): RawPromp
   return []
 }
 
-function parseJsonl(text: string, sink?: Map<string, string>): RawPrompt[] {
+export interface JsonlParseErrors {
+  /** JSON.parse 语法错误行数 */
+  syntax: number
+  /** JSON 合法但字段解析/fromUnknown 异常的行数 */
+  invalidItem: number
+}
+
+function parseJsonl(text: string, sink?: Map<string, string>): { prompts: RawPrompt[]; errors: JsonlParseErrors } {
   const out: RawPrompt[] = []
+  const errors: JsonlParseErrors = { syntax: 0, invalidItem: 0 }
   for (const line of text.split('\n')) {
     const s = line.trim()
     if (!s) continue
+    // 语法错误与业务解析异常分开计数（M-062），不再一个 catch 静默吞掉一切
+    let parsed: unknown
     try {
-      out.push(...fromUnknown(JSON.parse(s), sink))
+      parsed = JSON.parse(s)
     } catch {
-      /* 忽略坏行 */
+      errors.syntax++
+      continue
+    }
+    try {
+      const items = fromUnknown(parsed, sink)
+      // 不用展开 push 防大数组调用栈溢出；超限立即抛错且放在行级 catch 之外不被吞掉
+      for (const item of items) out.push(item)
+      if (out.length > MAX_IMPORT_ITEMS) {
+        throw new Error(`JSONL 解析条目超过 ${MAX_IMPORT_ITEMS} 条上限`)
+      }
+    } catch (e) {
+      if (e instanceof Error && e.message.includes(`超过 ${MAX_IMPORT_ITEMS} 条上限`)) throw e
+      errors.invalidItem++
     }
   }
-  return out
+  return { prompts: out, errors }
 }
 
 async function parseCsv(text: string, sink?: Map<string, string>): Promise<RawPrompt[]> {
   const { default: Papa } = await import('papaparse')
-  const res = Papa.parse<Record<string, string>>(text, { header: true, skipEmptyLines: true })
+  // preview 让 Papa 最多只解析/物化 MAX_IMPORT_ITEMS+1 行（含内部 header map），超出即由下方 rows.length 判定拒绝，防整包物化 OOM（M-061）
+  const res = Papa.parse<Record<string, string>>(text, {
+    header: true,
+    skipEmptyLines: true,
+    preview: MAX_IMPORT_ITEMS + 1,
+  })
   const rows = res.data ?? []
+  if (rows.length > MAX_IMPORT_ITEMS) {
+    throw new Error(`CSV 解析到 ${rows.length} 行，超过 ${MAX_IMPORT_ITEMS} 条上限`)
+  }
   return rows.map((row) => objectToRaw(row as Record<string, unknown>, sink, true)).filter(Boolean) as RawPrompt[]
 }
 
@@ -443,27 +536,29 @@ async function parseMarkdown(text: string, fallbackName = '导入', sink?: Map<s
 /** 字段映射摘要：目标字段 → 命中的源列/键名（按解析器实际取值记录，非事后推断） */
 export type FieldMapping = { target: string; source: string }[]
 
-function parseFormat(
+async function parseFormat(
   text: string,
   format: SourceFormat,
   fallbackName: string | undefined,
   sink?: Map<string, string>,
-): Promise<RawPrompt[]> {
+): Promise<{ prompts: RawPrompt[]; parseErrors?: JsonlParseErrors }> {
   switch (format) {
     case 'json':
-      return Promise.resolve(parseJson(text, sink))
-    case 'jsonl':
-      return Promise.resolve(parseJsonl(text, sink))
+      return { prompts: parseJson(text, sink) }
+    case 'jsonl': {
+      const r = parseJsonl(text, sink)
+      return { prompts: r.prompts, parseErrors: r.errors }
+    }
     case 'csv':
-      return parseCsv(text, sink)
+      return { prompts: await parseCsv(text, sink) }
     case 'yaml':
-      return parseYaml(text, sink)
+      return { prompts: await parseYaml(text, sink) }
     case 'markdown':
-      return parseMarkdown(text, fallbackName, sink)
+      return { prompts: await parseMarkdown(text, fallbackName, sink) }
     default: {
       // auto/未知：识别后走确定格式（detectFormat 恒返回具体格式，不会死循环）
       const f = detectFormat(text)
-      return f === format ? Promise.resolve([]) : parseFormat(text, f, fallbackName, sink)
+      return f === format ? { prompts: [] } : parseFormat(text, f, fallbackName, sink)
     }
   }
 }
@@ -472,14 +567,19 @@ export async function parsePromptsDetailedCore(
   text: string,
   format: SourceFormat,
   fallbackName?: string,
-): Promise<{ prompts: RawPrompt[]; mapping: FieldMapping }> {
+): Promise<{ prompts: RawPrompt[]; mapping: FieldMapping; parseErrors?: JsonlParseErrors }> {
   // 空输入直接返回空，避免 json 分支 JSON.parse('') 抛错打断整个导入流程
   if (!text.trim()) return { prompts: [], mapping: [] }
   const sink = new Map<string, string>()
-  const prompts = await parseFormat(text, format, fallbackName, sink)
-  // 规模上限：解析器本身不做去重/截断，一份超大的 CSV 会直接产出十万对象
+  const parsed = await parseFormat(text, format, fallbackName, sink)
+  const prompts = parsed.prompts
+  // 兜底规模上限（各解析器已先行在 map 前拦截，这里防未来新格式遗漏）
   if (prompts.length > MAX_IMPORT_ITEMS) {
     throw new Error(`解析到 ${prompts.length} 条，超过 ${MAX_IMPORT_ITEMS} 条上限`)
   }
-  return { prompts, mapping: [...sink.entries()].map(([target, source]) => ({ target, source })) }
+  return {
+    prompts,
+    mapping: [...sink.entries()].map(([target, source]) => ({ target, source })),
+    ...(parsed.parseErrors ? { parseErrors: parsed.parseErrors } : {}),
+  }
 }

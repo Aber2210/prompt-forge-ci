@@ -101,11 +101,15 @@ export function Select({ className, children, ...rest }: React.SelectHTMLAttribu
   )
 }
 
-export function Label({ children, className }: { children: React.ReactNode; className?: string }) {
+export function Label({ children, className, htmlFor, ...rest }: React.LabelHTMLAttributes<HTMLLabelElement>) {
   return (
-    <div className={cn('mb-1 text-[11px] font-medium uppercase tracking-wide text-fg-subtle', className)}>
+    <label
+      htmlFor={htmlFor}
+      className={cn('mb-1 block text-[11px] font-medium uppercase tracking-wide text-fg-subtle', className)}
+      {...rest}
+    >
       {children}
-    </div>
+    </label>
   )
 }
 
@@ -144,15 +148,18 @@ export function Checkbox({
   checked,
   onChange,
   className,
+  'aria-label': ariaLabel,
 }: {
   checked: boolean
   onChange: (v: boolean) => void
   className?: string
+  'aria-label'?: string
 }) {
   return (
     <button
       type="button"
       role="checkbox"
+      aria-label={ariaLabel}
       aria-checked={checked}
       onClick={(e) => {
         e.stopPropagation()
@@ -335,9 +342,14 @@ export function DiffView({ a, b, maxHeight = 'max-h-[240px]' }: { a: string; b: 
   useEffect(() => {
     let cancelled = false
     setParts(null)
-    void import('diff').then(({ diffLines }) => {
-      if (!cancelled) setParts(diffLines(a, b))
-    })
+    void import('diff')
+      .then(({ diffLines }) => {
+        if (!cancelled) setParts(diffLines(a, b))
+      })
+      .catch(() => {
+        // 懒加载 chunk 失败时不永久卡在加载态，回退展示原文（React 文本节点自动转义）
+        if (!cancelled) setParts([{ value: a || ' ', added: false, removed: false } as Change])
+      })
     return () => {
       cancelled = true
     }

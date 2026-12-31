@@ -281,7 +281,7 @@ describe('streamDownloadToDisk 封装', () => {
     })
     expect(res.ok).toBe(true)
     expect(calls.map((c) => c.cmd)).toEqual(['pf_set_allowed_hosts', 'pf_fetch_stream'])
-    expect(calls[0].args).toEqual({ hosts: ['127.0.0.1'] })
+    expect(calls[0].args).toEqual({ hosts: ['127.0.0.1:8191'] })
   })
 })
 

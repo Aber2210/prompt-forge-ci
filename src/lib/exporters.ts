@@ -1,5 +1,6 @@
 import type { Group, ProjectBundle, Prompt, PromptVersion, Source } from './types.ts'
-import { buildGroupPathMap } from './utils.ts'
+import { buildJsonBundlePayload, type JsonBundleInput } from './json-bundle.ts'
+import { buildJsonBundleSmart } from './worker-client.ts'
 
 /**
  * JSON 备份包。
@@ -19,101 +20,25 @@ export function toJsonBundle(
   versions?: PromptVersion[],
   projectBundles?: ProjectBundle[],
 ) {
-  // 预建索引：groupPath / sourceName 会被 prompts.map 逐条调用，线性 find 会把导出变成 O(P×(G+S))
-  const groupPathById = buildGroupPathMap(groups)
-  const sourceNameById = new Map(sources.map((s) => [s.id, s.name]))
-  const groupPath = (id: string | null): string => (id ? (groupPathById.get(id) ?? '') : '')
-  const sourceName = (id: string | null) => (id ? (sourceNameById.get(id) ?? '') : '')
-  const promptIds = new Set(prompts.map((p) => p.id))
-  const withVersions = versions !== undefined
-  const keptVersions = (versions ?? []).filter((v) => promptIds.has(v.promptId))
+  return JSON.stringify(buildJsonBundlePayload({ prompts, groups, sources, versions, projectBundles }), null, 2)
+}
 
-  return JSON.stringify(
-    {
-      format: 'prompt-forge',
-      version: projectBundles !== undefined ? 3 : withVersions ? 2 : 1,
-      exportedAt: new Date().toISOString(),
-      count: prompts.length,
-      versionCount: withVersions ? keptVersions.length : undefined,
-      groups: groups.map((g) => ({
-        // v2：还原时按 id 落库，父子关系不断
-        id: g.id,
-        name: groupPath(g.id),
-        parentId: g.parentId,
-        color: g.color,
-        order: g.order,
-        sourceId: g.sourceId ?? null,
-        createdAt: g.createdAt,
-        updatedAt: g.updatedAt,
-      })),
-      sources: sources.map((s) => ({
-        id: s.id,
-        name: s.name,
-        url: s.url,
-        format: s.format,
-        kind: s.kind,
-        enabled: s.enabled,
-        groupId: s.groupId,
-        itemCount: s.itemCount,
-        description: s.description,
-        createdAt: s.createdAt,
-        updatedAt: s.updatedAt,
-      })),
-      prompts: prompts.map((p) => ({
-        id: p.id,
-        title: p.title,
-        content: p.content,
-        type: p.type,
-        description: p.description,
-        messages: p.messages,
-        negative: p.negative,
-        params: p.params,
-        model: p.model,
-        tags: p.tags,
-        // v1 兼容字段：路径 / 源名，供旧导入器按名字建组
-        group: groupPath(p.groupId),
-        source: sourceName(p.sourceId),
-        // v2 还原字段：稳定 id，避免同名分组被合并、源被重建
-        groupId: p.groupId,
-        sourceId: p.sourceId,
-        author: p.author,
-        // 变量的 label / value / required 是用户在变量面板里填的，只导 content 会全部丢失
-        variables: p.variables,
-        favorite: !!p.favorite,
-        rating: p.rating,
-        notes: p.notes,
-        usageCount: p.usageCount,
-        lastUsedAt: p.lastUsedAt ? new Date(p.lastUsedAt).toISOString() : undefined,
-        // 往返字段：置顶/状态/远端 ID 不导出的话，还原后置顶丢失、回收站条目被复活成 active
-        pinned: !!p.pinned,
-        status: p.status,
-        remoteId: p.remoteId,
-        pipeline: p.pipeline,
-        // 用毫秒数而非 ISO：还原侧 parseSyncBundle 按数字解析，字符串会被归零
-        createdAt: p.createdAt,
-        updatedAt: p.updatedAt,
-      })),
-      ...(withVersions
-        ? {
-            versions: keptVersions.map((v) => ({
-              id: v.id,
-              promptId: v.promptId,
-              version: v.version,
-              title: v.title,
-              content: v.content,
-              negative: v.negative,
-              messages: v.messages,
-              changeNote: v.changeNote,
-              createdAt: v.createdAt,
-            })),
-          }
-        : {}),
-      // v3：视频项目与其镜头；资产文件不随包（只在 manifest 中保留引用）
-      ...(projectBundles ? { projects: projectBundles } : {}),
-    },
-    null,
-    2,
-  )
+/** 异步版 JSON 备份导出：大库在 Worker 中构建并序列化，小库直接同步序列化（DEV-14） */
+export async function toJsonBundleAsync(
+  prompts: Prompt[],
+  groups: (Pick<Group, 'id' | 'name' | 'parentId'> & Partial<Group>)[],
+  sources: (Pick<Source, 'id' | 'name' | 'url'> & Partial<Source>)[],
+  versions?: PromptVersion[],
+  projectBundles?: ProjectBundle[],
+): Promise<string> {
+  const input: JsonBundleInput = { prompts, groups, sources, versions, projectBundles }
+  return buildJsonBundleSmart(input)
+}
+
+/** 共享 CSV 序列化（UTF-8 BOM + 公式注入/引号转义）：toCsv 与项目 manifest CSV 统一调用（M-066）。
+ * 没有 BOM 时 Windows Excel 双击按 GBK 解析中文全乱码。 */
+export function serializeCsvRows(rows: unknown[][]): string {
+  return '\uFEFF' + rows.map((r) => r.map(csvCell).join(',')).join('\n')
 }
 
 function csvCell(v: unknown): string {
@@ -126,25 +51,25 @@ function csvCell(v: unknown): string {
 
 /* CSV 列目录：UI 选列与表头共用一份定义，避免两处漂移 */
 export const CSV_COLUMNS = [
-  { key: 'title', label: '标题' },
-  { key: 'type', label: '类型' },
-  { key: 'content', label: '正文' },
-  { key: 'negative', label: '负向提示词' },
-  { key: 'description', label: '描述' },
-  { key: 'tags', label: '标签' },
-  { key: 'group', label: '分组' },
-  { key: 'model', label: '模型' },
-  { key: 'favorite', label: '收藏' },
-  { key: 'usageCount', label: '使用次数' },
-  { key: 'updatedAt', label: '更新时间' },
-  { key: 'status', label: '状态' },
-  { key: 'pinned', label: '置顶' },
-  { key: 'rating', label: '评分' },
-  { key: 'notes', label: '备注' },
-  { key: 'variables', label: '变量' },
-  { key: 'messages', label: '对话消息' },
-  { key: 'createdAt', label: '创建时间' },
-  { key: 'author', label: '作者' },
+  { key: 'title', label: '标题', labelKey: 'export.csvCol.title' },
+  { key: 'type', label: '类型', labelKey: 'export.csvCol.type' },
+  { key: 'content', label: '正文', labelKey: 'export.csvCol.content' },
+  { key: 'negative', label: '负向提示词', labelKey: 'export.csvCol.negative' },
+  { key: 'description', label: '描述', labelKey: 'export.csvCol.description' },
+  { key: 'tags', label: '标签', labelKey: 'export.csvCol.tags' },
+  { key: 'group', label: '分组', labelKey: 'export.csvCol.group' },
+  { key: 'model', label: '模型', labelKey: 'export.csvCol.model' },
+  { key: 'favorite', label: '收藏', labelKey: 'export.csvCol.favorite' },
+  { key: 'usageCount', label: '使用次数', labelKey: 'export.csvCol.usageCount' },
+  { key: 'updatedAt', label: '更新时间', labelKey: 'export.csvCol.updatedAt' },
+  { key: 'status', label: '状态', labelKey: 'export.csvCol.status' },
+  { key: 'pinned', label: '置顶', labelKey: 'export.csvCol.pinned' },
+  { key: 'rating', label: '评分', labelKey: 'export.csvCol.rating' },
+  { key: 'notes', label: '备注', labelKey: 'export.csvCol.notes' },
+  { key: 'variables', label: '变量', labelKey: 'export.csvCol.variables' },
+  { key: 'messages', label: '对话消息', labelKey: 'export.csvCol.messages' },
+  { key: 'createdAt', label: '创建时间', labelKey: 'export.csvCol.createdAt' },
+  { key: 'author', label: '作者', labelKey: 'export.csvCol.author' },
 ] as const
 export type CsvKey = (typeof CSV_COLUMNS)[number]['key']
 /** 默认导出列 = 既有 11 列，保证老用户/脚本拿到的 CSV 形状不变 */
@@ -215,8 +140,7 @@ export function toCsv(prompts: Prompt[], groupName: (id: string | null) => strin
       : CSV_COLUMNS.filter((c) => (CSV_DEFAULT_COLS as string[]).includes(c.key))
   const header = selected.map((c) => c.key)
   const rows = prompts.map((p) => selected.map((c) => csvValue(p, c.key, groupName)))
-  // UTF-8 BOM：没有它，Windows Excel 双击打开按 GBK 解析，中文全乱码
-  return '\uFEFF' + [header, ...rows].map((r) => r.map(csvCell).join(',')).join('\n')
+  return serializeCsvRows([header, ...rows])
 }
 
 /** YAML 标量：JSON.stringify 的输出（双引号字符串）是合法 YAML 1.2 标量，换行/引号/冒号/# 全部转义，杜绝 frontmatter 结构注入 */

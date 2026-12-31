@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Search,
   Plus,
@@ -115,20 +115,20 @@ export function TopBar({
       if (blurTimerRef.current) clearTimeout(blurTimerRef.current)
     }
   }, [])
-  const cancelPending = () => {
+  const cancelPending = useCallback(() => {
     if (debounceRef.current) {
       clearTimeout(debounceRef.current)
       debounceRef.current = null
     }
-  }
+  }, [])
 
   // 外部改 query（点标签、清空、命令面板）时同步回输入框，并取消在途的防抖
   useEffect(() => {
     cancelPending()
     setText(query)
-  }, [query])
+  }, [query, cancelPending])
 
-  useEffect(() => cancelPending, [])
+  useEffect(() => cancelPending, [cancelPending])
 
   const onType = (v: string) => {
     setText(v)
@@ -139,12 +139,12 @@ export function TopBar({
     }, SEARCH_DEBOUNCE)
   }
 
-  const clearQuery = () => {
+  const clearQuery = useCallback(() => {
     cancelPending()
     setText('')
     setQuery('')
     setSugIdx(0)
-  }
+  }, [cancelPending, setQuery])
 
   /* 保存当前搜索为智能集合 */
   const canSaveView = Boolean(text.trim()) || types.length > 0
@@ -198,7 +198,7 @@ export function TopBar({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [setQuery])
+  }, [setQuery, clearQuery])
 
   return (
     <div className="flex flex-col gap-2 border-b border-border bg-surface/60 px-4 py-2.5 backdrop-blur">

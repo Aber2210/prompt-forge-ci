@@ -1,3 +1,11 @@
+import {
+  buildCloudPrompt,
+  mapUpstreamErrorShared,
+  normalizeBaseUrl,
+  parseAspectRatio,
+  sanitizeText,
+} from '../shared.mjs'
+export { normalizeBaseUrl, parseAspectRatio, sanitizeText }
 /**
  * 云端图像代理桥接的纯逻辑：契约请求 → OpenAI 兼容 /images/generations 载荷，
  * 以及上游响应解析、错误脱敏、下载 URL 白名单。
@@ -16,22 +24,6 @@ export const CAPABILITIES = ['keyframe']
 export const ALLOWED_SIZES = ['1024x1024', '1024x1536', '1536x1024']
 
 /** 归一化上游 base URL：仅 http(s)、无内嵌凭据/查询/片段、去尾斜杠；不合法返回 null */
-export function normalizeBaseUrl(raw) {
-  if (typeof raw !== 'string') return null
-  const trimmed = raw.trim()
-  if (!trimmed) return null
-  let u
-  try {
-    u = new URL(trimmed)
-  } catch {
-    return null
-  }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
-  if (u.username || u.password) return null
-  if (u.search || u.hash) return null
-  const pathname = u.pathname.replace(/\/+$/, '')
-  return `${u.origin}${pathname}`
-}
 
 /** 拼接 {base}/images/generations；base 已带该后缀时不重复拼接 */
 export function imagesGenerationsUrl(baseUrl) {
@@ -41,15 +33,6 @@ export function imagesGenerationsUrl(baseUrl) {
 }
 
 /** 解析 "16:9" / "4/3" 等宽高比；无法解析返回 null */
-export function parseAspectRatio(aspect) {
-  if (typeof aspect !== 'string') return null
-  const m = aspect.trim().match(/^(\d+(?:\.\d+)?)\s*[:xX/]\s*(\d+(?:\.\d+)?)$/)
-  if (!m) return null
-  const a = Number(m[1])
-  const b = Number(m[2])
-  if (!(a > 0) || !(b > 0)) return null
-  return a / b
-}
 
 /**
  * 按宽高比选择上游 size：
@@ -77,14 +60,7 @@ export function sizeForRequest(request) {
 
 /** 把契约里的风格 / 镜头提示词 / 负向词拼成上游 prompt（风格前缀规则与 ComfyUI 桥接一致） */
 export function buildPrompt(request) {
-  const project = request?.project && typeof request.project === 'object' ? request.project : {}
-  const shot = request?.shot && typeof request.shot === 'object' ? request.shot : {}
-  const style = typeof project.style === 'string' ? project.style.trim() : ''
-  const rawPrompt = typeof shot.prompt === 'string' ? shot.prompt : typeof shot.action === 'string' ? shot.action : ''
-  const body = rawPrompt.trim()
-  const withStyle = style && !body.startsWith(style) ? `${style}. ${body}` : body
-  const negative = typeof shot.negative === 'string' ? shot.negative.trim() : ''
-  return negative ? `${withStyle}\n\nNegative prompt: ${negative}` : withStyle
+  return buildCloudPrompt(request)
 }
 
 /** 校验生成契约请求；返回空串表示合法，否则为可直接回给前端的中文错误 */
@@ -157,26 +133,8 @@ export function isAllowedDownloadUrl(rawUrl, baseUrl) {
 }
 
 /** 脱敏上游错误文本：去掉密钥原文、Bearer 头与常见 sk- 形态，压缩空白 */
-export function sanitizeText(value, secret = '') {
-  let s = String(value ?? '')
-  if (secret && secret.length >= 4) s = s.split(secret).join('***')
-  s = s.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer ***')
-  s = s.replace(/\bsk-[A-Za-z0-9_-]{6,}/g, 'sk-***')
-  return s.replace(/\s+/g, ' ').trim()
-}
 
 /** 把上游非 2xx 映射为桥接 502 的可读中文错误（不泄漏密钥） */
 export function mapUpstreamError(status, bodyText, apiKey = '') {
-  let detail = ''
-  try {
-    const parsed = JSON.parse(bodyText)
-    const raw = parsed?.error?.message ?? parsed?.message ?? parsed?.error ?? ''
-    detail = typeof raw === 'string' ? raw : JSON.stringify(raw)
-  } catch {
-    detail = String(bodyText || '')
-  }
-  detail = sanitizeText(detail, apiKey).slice(0, 300)
-  if (status === 401 || status === 403) return `上游图像接口鉴权失败（${status}），请检查 PF_CLOUD_API_KEY`
-  if (status === 429) return `上游图像接口限流（429），请稍后重试`
-  return `上游图像接口返回 ${status}${detail ? `：${detail}` : ''}`
+  return mapUpstreamErrorShared(status, bodyText, apiKey, '上游图像接口', 'PF_CLOUD_API_KEY')
 }

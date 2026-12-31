@@ -4,6 +4,7 @@ import {
   pickSnapshotFile,
   readMirrorFile,
   requestSnapshotPermission,
+  takeSnapshot,
   type SafetyStatus,
 } from '../../lib/persistence.ts'
 import { useUI } from '../../store.ts'
@@ -34,6 +35,9 @@ export function MirrorSection({ st, onBusyChange, onMsg, onRefresh }: Props) {
       return
     }
     toast(t('safety.mirror.bound', { name: r.name ?? '' }))
+    // PM-09：绑定新文件后立即强制写一次当前快照，避免新文件在下个周期前一直为空
+    const snap = await takeSnapshot(true)
+    if (!snap.ok) toast(snap.error ?? t('safety.snapshot.failed'), 'error')
     void onRefresh()
   }
 
@@ -44,6 +48,9 @@ export function MirrorSection({ st, onBusyChange, onMsg, onRefresh }: Props) {
       return
     }
     toast(t('safety.mirror.permissionGranted'))
+    // PM-09：重新授权后立即补写一次镜像
+    const snap = await takeSnapshot(true)
+    if (!snap.ok) toast(snap.error ?? t('safety.snapshot.failed'), 'error')
     void onRefresh()
   }
 

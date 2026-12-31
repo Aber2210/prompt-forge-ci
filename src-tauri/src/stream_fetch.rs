@@ -28,7 +28,7 @@ use crate::http_fetch::{
 };
 use crate::net_guard::{allowed_host_for, base_http_client, check_target};
 use crate::secret_vault::{build_hop_headers, load_auth_refs, refs_match_url};
-use crate::secrets::{portable_data_dir, redact_secrets};
+use crate::secrets::{app_data_dir, redact_secrets};
 
 /// 单文件硬上限：1 GiB（`max_bytes` 只能收窄，不能超过）。
 pub(crate) const MAX_STREAM_BYTES: u64 = 1024 * 1024 * 1024;
@@ -260,7 +260,31 @@ fn create_part_file(downloads: &Path) -> Result<(PathBuf, File), String> {
 
 /// 把已写完的临时文件提交为最终文件：不覆盖已有文件（先选未占用的 `base` / `base-1`…`base-99`），
 /// 优先用 `hard_link`（跨平台原子 no-clobber，目标存在即失败），文件系统不支持硬链接时回退
-/// 存在性检查 + `rename`。成功后删除临时文件。
+/// `OpenOptions::create_new(true)` 独占原子创建（不覆盖目标）后拷贝。成功后删除临时文件（M-035）。
+/// 不支持硬链接文件系统上的原子 no-clobber 回退：create_new 在 OS 层独占创建目标（无 check-then-rename 窗口），
+/// 成功后由调用方删除临时文件；写失败仅清理本次自建半成品；目标已存在返回 Ok(false) 让上层换下一个候选名。
+fn copy_part_exclusive_no_clobber(tmp: &Path, target: &Path) -> std::io::Result<bool> {
+    let mut dst = match OpenOptions::new().write(true).create_new(true).open(target) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let copy_result = (|| {
+        let mut src = fs::File::open(tmp)?;
+        std::io::copy(&mut src, &mut dst)?;
+        std::io::Write::flush(&mut dst)?;
+        Ok(())
+    })();
+    drop(dst);
+    match copy_result {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            let _ = fs::remove_file(target);
+            Err(e)
+        }
+    }
+}
+
 fn commit_part_file(tmp: &Path, downloads: &Path, base: &str) -> Result<(String, PathBuf), String> {
     for n in 0..=99 {
         let Some(candidate) = candidate_name(base, n) else {
@@ -281,16 +305,14 @@ fn commit_part_file(tmp: &Path, downloads: &Path, base: &str) -> Result<(String,
                 return Ok((candidate, target));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => {
-                if fs::symlink_metadata(&target).is_ok() {
-                    continue;
+            Err(_) => match copy_part_exclusive_no_clobber(tmp, &target) {
+                Ok(true) => {
+                    let _ = fs::remove_file(tmp);
+                    return Ok((candidate, target));
                 }
-                match fs::rename(tmp, &target) {
-                    Ok(()) => return Ok((candidate, target)),
-                    Err(re) if re.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                    Err(re) => return Err(format!("保存下载文件失败：{re}")),
-                }
-            }
+                Ok(false) => continue,
+                Err(re) => return Err(format!("保存下载文件失败：{re}")),
+            },
         }
     }
     Err("同名文件过多（已尝试 99 个序号），已拒绝覆盖".to_string())
@@ -298,10 +320,10 @@ fn commit_part_file(tmp: &Path, downloads: &Path, base: &str) -> Result<(String,
 
 /* ---------------- 网络流式下载 ---------------- */
 
-/// 桌面端命令入口：数据目录取自 `portable_data_dir()`（exe 同级 `data/`）。
+/// 桌面端命令入口：数据目录取自统一 `app_data_dir()`（Windows 优先便携 data/，只读/非 Windows 回落标准目录）。
 #[tauri::command]
 pub async fn pf_fetch_stream(args: StreamFetchArgs) -> Result<StreamFetchResult, String> {
-    let data_dir = portable_data_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
+    let data_dir = app_data_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
     download_stream_to_dir(args, &data_dir).await
 }
 
@@ -386,11 +408,21 @@ async fn run_stream(args: StreamFetchArgs, data_dir: &Path) -> Result<StreamFetc
     for hop in 0..=MAX_REDIRECTS {
         let allow_host = allowed_host_for(&cur_url);
         let check_url = cur_url.clone();
-        let ips = tauri::async_runtime::spawn_blocking(move || {
-            check_target(&check_url, allow_host.as_deref())
-        })
-        .await
-        .map_err(|e| format!("目标校验任务失败：{e}"))??;
+        let check_fut = async move {
+            tauri::async_runtime::spawn_blocking(move || {
+                check_target(&check_url, allow_host.as_deref())
+            })
+            .await
+            .map_err(|e| format!("目标校验任务失败：{e}"))?
+        };
+        // DEV-10：流式下载的目标 DNS/校验阶段同样受取消与单次校验超时约束
+        let ips = crate::http_fetch::run_cancellable_deadline(
+            &cancel_flag,
+            check_fut,
+            Duration::from_secs(15),
+            "DNS/目标校验超时（15s 上限）",
+        )
+        .await?;
         if cancel_flag.is_canceled() {
             return Err(FETCH_CANCELED_ERR.to_string());
         }
@@ -632,7 +664,7 @@ pub(crate) fn remove_download_in_dir(file_name: &str, data_dir: &Path) -> Result
 /// 桌面端命令：查询 `<data>/downloads/<file_name>` 的名称与字节数（不返回路径）。
 #[tauri::command]
 pub fn pf_download_info(file_name: String) -> Result<DownloadFileInfo, String> {
-    let data_dir = portable_data_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
+    let data_dir = app_data_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
     download_info_in_dir(&file_name, &data_dir).map_err(|e| sanitize_stream_error(&e))
 }
 
@@ -643,7 +675,7 @@ pub fn pf_read_download_chunk(
     offset: u64,
     len: u32,
 ) -> Result<tauri::ipc::Response, String> {
-    let data_dir = portable_data_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
+    let data_dir = app_data_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
     let bytes = read_download_chunk_in_dir(&file_name, offset, len, &data_dir)
         .map_err(|e| sanitize_stream_error(&e))?;
     Ok(tauri::ipc::Response::new(bytes))
@@ -652,12 +684,61 @@ pub fn pf_read_download_chunk(
 /// 桌面端命令：删除 `<data>/downloads/<file_name>`；不存在返回 `false`。
 #[tauri::command]
 pub fn pf_remove_download(file_name: String) -> Result<bool, String> {
-    let data_dir = portable_data_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
+    let data_dir = app_data_dir().ok_or_else(|| "无法定位应用数据目录".to_string())?;
     remove_download_in_dir(&file_name, &data_dir).map_err(|e| sanitize_stream_error(&e))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn n87_exclusive_fallback_no_overwrite_and_concurrent_single_winner() {
+        let dir = std::env::temp_dir().join(format!("pf-n87-noclobber-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let target = dir.join("target.bin");
+
+        // 预置既有文件：回退绝不能覆盖它
+        fs::write(&target, b"ORIGINAL_KEEP_ME").unwrap();
+        let src_existing = dir.join("src_existing.part");
+        fs::write(&src_existing, vec![7u8; 2048]).unwrap();
+        let r0 = copy_part_exclusive_no_clobber(&src_existing, &target).unwrap();
+        assert!(!r0, "目标已存在必须返回 false 而不覆盖");
+        assert_eq!(fs::read(&target).unwrap(), b"ORIGINAL_KEEP_ME");
+
+        // 并发 8 线程同写同一不存在目标：恰好 1 个成功，其余 AlreadyExists=false，内容完整不交错
+        let target2 = dir.join("race_target.bin");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut hs = Vec::new();
+        for i in 0..8usize {
+            let d = dir.clone();
+            let t = target2.clone();
+            let b = barrier.clone();
+            hs.push(std::thread::spawn(move || {
+                let tmp = d.join(format!("src_{i}.part"));
+                let len = 4096 + i * 137;
+                fs::write(&tmp, vec![(i + 1) as u8; len]).unwrap();
+                b.wait();
+                let won = copy_part_exclusive_no_clobber(&tmp, &t).unwrap();
+                let _ = fs::remove_file(&tmp);
+                (won, len, (i + 1) as u8)
+            }));
+        }
+        let outs: Vec<(bool, usize, u8)> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        let winners: Vec<_> = outs.iter().filter(|x| x.0).collect();
+        assert_eq!(
+            winners.len(),
+            1,
+            "并发 create_new 只能有一个获胜者: {outs:?}"
+        );
+        let got = fs::read(&target2).unwrap();
+        let (_, win_len, win_byte) = winners[0];
+        assert_eq!(got.len(), *win_len);
+        assert!(
+            got.iter().all(|&x| x == *win_byte),
+            "文件内容必须完整来自单一获胜者"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use crate::http_fetch::abort_request;
     use crate::net_guard::allowlist_test_lock;
@@ -704,9 +785,27 @@ mod tests {
     impl LoopbackAllowGuard {
         fn new() -> Self {
             let lock = allowlist_test_lock();
-            set_allowed_private_hosts(vec!["127.0.0.1".to_string()]);
+            set_allowed_private_hosts(Vec::new());
             Self { _lock: lock }
         }
+    }
+
+    /// 按测试服务器的精确 127.0.0.1:port 加入白名单（DEV-05 端口粒度契约下测试与生产同口径）。
+    fn allow_loopback_urls(urls: &[String]) {
+        let mut auths = Vec::new();
+        for u in urls {
+            if let Ok(url) = reqwest::Url::parse(u) {
+                if let (Some(h), Some(p)) = (url.host_str(), url.port_or_known_default()) {
+                    let auth = format!("{}:{}", h, p);
+                    if let Some(norm) = crate::net_guard::sanitize_allowed_authority(&auth) {
+                        if !auths.contains(&norm) {
+                            auths.push(norm);
+                        }
+                    }
+                }
+            }
+        }
+        set_allowed_private_hosts(auths);
     }
 
     impl Drop for LoopbackAllowGuard {
@@ -977,6 +1076,7 @@ mod tests {
             let _ = s.flush();
         });
         let _allow = LoopbackAllowGuard::new();
+        allow_loopback_urls(&[server.url("/")]);
         let url = server.url("/files/clip.mp4");
         let res = tauri::async_runtime::block_on(download_stream_to_dir(
             StreamFetchArgs {
@@ -1035,6 +1135,7 @@ mod tests {
             let _ = s.flush();
         });
         let _allow = LoopbackAllowGuard::new();
+        allow_loopback_urls(&[server.url("/")]);
         let started = Instant::now();
         let res = tauri::async_runtime::block_on(download_stream_to_dir(
             StreamFetchArgs {
@@ -1102,6 +1203,7 @@ mod tests {
             let _ = s.write_all(&[1u8; 4096]);
         });
         let _allow = LoopbackAllowGuard::new();
+        allow_loopback_urls(&[server.url("/")]);
         let err = tauri::async_runtime::block_on(download_stream_to_dir(
             StreamFetchArgs {
                 url: server.url("/big.bin"),
@@ -1131,6 +1233,7 @@ mod tests {
             let _ = s.flush();
         });
         let _allow = LoopbackAllowGuard::new();
+        allow_loopback_urls(&[server.url("/")]);
         let err = tauri::async_runtime::block_on(download_stream_to_dir(
             StreamFetchArgs {
                 url: server.url("/stream.bin"),
@@ -1160,6 +1263,7 @@ mod tests {
             let _ = s.flush();
         });
         let _allow = LoopbackAllowGuard::new();
+        allow_loopback_urls(&[server.url("/")]);
         let err = tauri::async_runtime::block_on(download_stream_to_dir(
             StreamFetchArgs {
                 url: server.url("/fail.bin"),
@@ -1206,6 +1310,7 @@ mod tests {
             let _ = s.flush();
         });
         let _allow = LoopbackAllowGuard::new();
+        allow_loopback_urls(&[first_server.url("/"), final_server.url("/")]);
         let res = tauri::async_runtime::block_on(download_stream_to_dir(
             StreamFetchArgs {
                 url: first_server.url("/start"),
@@ -1257,6 +1362,7 @@ mod tests {
         };
         let _allow = LoopbackAllowGuard::new();
         let s1 = make_server(b"first");
+        allow_loopback_urls(&[s1.url("/")]);
         let r1 = tauri::async_runtime::block_on(download_stream_to_dir(
             StreamFetchArgs {
                 url: s1.url("/a"),
@@ -1267,6 +1373,7 @@ mod tests {
         ))
         .unwrap();
         let s2 = make_server(b"second");
+        allow_loopback_urls(&[s2.url("/")]);
         let r2 = tauri::async_runtime::block_on(download_stream_to_dir(
             StreamFetchArgs {
                 url: s2.url("/a"),
@@ -1297,11 +1404,14 @@ mod tests {
             );
             let _ = s.write_all(&[9u8; 1024]);
             let _ = s.flush();
-            // 故意停顿，等待客户端读取下一块时被 pf_abort 唤醒
-            thread::sleep(Duration::from_millis(600));
+            // 故意停顿，等待客户端读取下一块时被 pf_abort 唤醒。
+            // 停顿给 1500ms（取消在 120ms 触发），留出充足的并行 CI 线程调度余量，
+            // 避免线程短暂调度延迟撞上墙钟预算造成假失败；若取消失效仍会卡满 1500ms 而失败。
+            thread::sleep(Duration::from_millis(1500));
             let _ = s.write_all(&[9u8; 1024]);
         });
         let _allow = LoopbackAllowGuard::new();
+        allow_loopback_urls(&[server.url("/")]);
         let request_id = "req_stream_cancel_inflight";
         let cancel_id = request_id.to_string();
         let cancel_handle = thread::spawn(move || {
@@ -1323,8 +1433,8 @@ mod tests {
         cancel_handle.join().unwrap();
         assert!(err.contains("PF_FETCH_CANCELED"), "{err}");
         assert!(
-            elapsed < Duration::from_millis(450),
-            "取消应即时返回，实际 {:?}",
+            elapsed < Duration::from_millis(1000),
+            "取消应即时返回（远早于服务端 1500ms 停顿结束），实际 {:?}",
             elapsed
         );
         assert!(files_in_dir(&dir.path().join("downloads")).is_empty());
@@ -1344,6 +1454,7 @@ mod tests {
                 );
             });
             let _allow = LoopbackAllowGuard::new();
+            allow_loopback_urls(&[server.url("/")]);
             let err = tauri::async_runtime::block_on(download_stream_to_dir(
                 StreamFetchArgs {
                     url: server.url("/x.bin"),
@@ -1367,6 +1478,7 @@ mod tests {
                 );
             });
             let _allow = LoopbackAllowGuard::new();
+            allow_loopback_urls(&[server.url("/")]);
             let err = tauri::async_runtime::block_on(download_stream_to_dir(
                 StreamFetchArgs {
                     url: server.url("/x.bin"),

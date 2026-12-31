@@ -25,7 +25,7 @@ import {
 import { loadProviderStore, resolveProviders } from './providers.ts'
 import { saveProjectAsset, readProjectAsset, MAX_ASSET_BYTES } from './assets.ts'
 import { saveProjectAssetFromDownload } from './asset-stream.ts'
-import { streamDownloadToDisk } from './download-stream.ts'
+import { streamDownloadToDisk, removeDownloadFile } from './download-stream.ts'
 import { IS_TAURI } from './platform.ts'
 import { updateShot } from './studio.ts'
 import { createInFlightRegistry } from './inflight.ts'
@@ -47,12 +47,15 @@ export const MAX_ATTEMPTS = 3
 export class GenerationError extends Error {
   retryable: boolean
   status?: number
+  /** 服务端 429 Retry-After 响应头解析出的等待毫秒（M-075） */
+  retryAfterMs?: number
 
-  constructor(message: string, opts: { retryable: boolean; status?: number }) {
+  constructor(message: string, opts: { retryable: boolean; status?: number; retryAfterMs?: number }) {
     super(message)
     this.name = 'GenerationError'
     this.retryable = opts.retryable
     this.status = opts.status
+    this.retryAfterMs = opts.retryAfterMs
   }
 }
 
@@ -155,9 +158,11 @@ async function postJson(cfg: StudioProvider, req: GenerationRequest, signal: Abo
     throw new GenerationError(e instanceof Error ? e.message : String(e), { retryable: false })
   }
   if (!res.ok) {
+    const retryAfterMs = res.status === 429 ? parseRetryAfterMs(res.headers.get('retry-after')) : undefined
     throw new GenerationError(`生成服务返回 ${res.status}：${text.slice(0, 300)}`, {
       retryable: isRetryableStatus(res.status),
       status: res.status,
+      retryAfterMs,
     })
   }
   try {
@@ -431,8 +436,11 @@ async function streamReplyToAsset(
     if (downloaded.canceled || timeout.aborted) throw new Error('下载生成结果超时')
     throw new Error(downloaded.error || '下载生成结果失败')
   }
-  if (signal?.aborted) throw new GenerationCanceledError()
+  // 已落盘临时文件一旦未移交 saveProjectAssetFromDownload（其 finally 会删临时文件），由本层 finally 兜底删除，防孤儿残留（M-049）
+  let handedOff = false
   try {
+    if (signal?.aborted || sig.aborted) throw new GenerationCanceledError()
+    handedOff = true
     return await saveProjectAssetFromDownload({
       projectId: meta.projectId,
       shotId: meta.shotId,
@@ -448,6 +456,14 @@ async function streamReplyToAsset(
       throw new Error('下载生成结果超时', { cause: e })
     }
     throw e
+  } finally {
+    if (!handedOff) {
+      try {
+        await removeDownloadFile(downloaded.fileName)
+      } catch {
+        /* 临时文件清理失败不掩盖取消或原始错误 */
+      }
+    }
   }
 }
 
@@ -501,8 +517,21 @@ async function callWithRetry(
       lastError = e instanceof Error ? e : new Error(String(e))
       const retryable = e instanceof GenerationError ? e.retryable : false
       if (!retryable || attempts >= MAX_ATTEMPTS) throw lastError
-      // 指数退避 + 抖动：1s / 2s，避免多镜头同时重试打成脉冲
-      await sleep(1000 * 2 ** (attempts - 1) + Math.floor(Math.random() * 300))
+      // 指数退避 + 抖动（1s / 2s）；429 带 Retry-After 时取较大值，确保限流窗口未满不提前耗尽重试（M-075/F-24）。
+      // 退避用 sleepAbortable：外部 signal abort 立即中止等待抛 GenerationCanceledError，不再睡满退避。
+      const backoff = 1000 * 2 ** (attempts - 1) + Math.floor(Math.random() * 300)
+      const retryAfter = e instanceof GenerationError ? e.retryAfterMs : undefined
+      const waitMs = retryAfter !== undefined ? Math.max(backoff, retryAfter) : backoff
+      try {
+        if (signal) await sleepAbortable(waitMs, signal)
+        else await sleep(waitMs)
+      } catch (sleepErr) {
+        if (signal?.aborted || (sleepErr instanceof Error && sleepErr.name === 'AbortError')) {
+          throw new GenerationCanceledError()
+        }
+        throw sleepErr
+      }
+      if (signal?.aborted) throw new GenerationCanceledError()
     }
   }
   throw lastError ?? new Error('生成失败')
@@ -544,7 +573,8 @@ export async function runShot(
 
   const startedAt = Date.now()
   const run: ShotRun = {
-    id: `run_${crypto.randomUUID().slice(0, 8)}`,
+    // 完整 UUID 去连字符（32 位十六进制，满熵）：避免 8 位截断生日碰撞覆盖历史 run 或串到桥接幂等缓存（M-076）
+    id: `run_${crypto.randomUUID().replace(/-/g, '')}`,
     projectId,
     shotId,
     kind,
@@ -552,11 +582,12 @@ export async function runShot(
     status: 'running',
     startedAt,
   }
-  await db.runs.put(run)
 
   let attempts = 0
   let currentProvider = candidates[0].name
   try {
+    // 首次落库必须放在 try...finally 内：put 抛错（quota/事务失败）也要走 finally release()，释放 inFlight 占位（M-077/F-25）
+    await db.runs.put(run)
     const [shots, assets] = await Promise.all([
       db.shots.where('projectId').equals(projectId).sortBy('order'),
       db.assets.where('shotId').equals(shotId).toArray(),

@@ -15,6 +15,7 @@ installGlobalHandlers()
 void registerPwa(() => {
   useUI.getState().toast('发现新版本，点击刷新更新', 'info', {
     label: '刷新',
+    sticky: true,
     onClick: () => {
       activatePwaUpdate()
     },

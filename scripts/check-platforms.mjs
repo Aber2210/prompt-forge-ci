@@ -84,6 +84,15 @@ check('FLUX：负面词被改写成 Avoid 而非丢弃', fl.prompt.includes('Avo
 const nb = adapt('nano-banana', T2I)
 check('Nano Banana：T2I 为叙述句且以句号收尾', nb.prompt.trim().endsWith('.'))
 check('Nano Banana：不含权重语法', !/::[0-9]/.test(nb.prompt))
+// F-32（M-073）：Nano Banana T2I 负面词不得静默丢弃，须按 README 承诺改写为正向表述
+const nbNeg = adapt('nano-banana', { ...T2I, negative: 'blurry, watermark', textOnImage: '' })
+check(
+  'Nano Banana：T2I 把 ir.negative 编入 prompt 且改写为正向画面约束',
+  nbNeg.prompt.includes('blurry, watermark') && /clean and professional|no blurry/i.test(nbNeg.prompt),
+  nbNeg.prompt,
+)
+const nbNoNeg = adapt('nano-banana', { ...T2I, negative: '' })
+check('Nano Banana：无负面词时不硬塞负面约束', !nbNoNeg.prompt.includes('clean and professional'), nbNoNeg.prompt)
 
 const gpt = adapt('gpt-image', T2I)
 check('GPT Image：结构化输出以 Goal 开头', gpt.prompt.startsWith('Goal:'))
@@ -296,6 +305,16 @@ check(
   '视频对比模式每条都有输出',
   adaptVideoAll(V2V).every(({ output }) => output.prompt.trim().length > 0),
 )
+
+/* ---------- F-44（M-097）：Midjourney Video params 纯参数串可直接复制 ---------- */
+{
+  const mv = adaptVideo('mj-video', { ...SAMPLE_VIDEO_IR, mode: 't2v' })
+  check(
+    'Midjourney Video：params 仅为可复制纯参数 --video，不混中文说明伪参数',
+    mv.params === '--video',
+    String(mv.params),
+  )
+}
 
 summary({
   render: ({ failed, lines }) =>

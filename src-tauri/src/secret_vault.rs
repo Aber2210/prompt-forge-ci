@@ -22,6 +22,7 @@
 //! - 非 Windows 平台 DPAPI 不可用，前端不启用本库并保持原有明文降级路径。
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,7 +31,7 @@ use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 use crate::net_guard::sanitize_allowed_host;
-use crate::secrets::{dpapi, hex_decode, hex_encode, portable_data_dir};
+use crate::secrets::{app_data_dir, dpapi, hex_decode, hex_encode};
 
 const VAULT_FILE: &str = "secrets.json";
 const VAULT_VERSION: u8 = 1;
@@ -358,23 +359,33 @@ fn load_entries_from(path: &Path) -> Result<HashMap<String, VaultEntry>, String>
     let file: VaultFile = match serde_json::from_str(&text) {
         Ok(f) => f,
         Err(_) => {
-            eprintln!("[secret_vault] 凭据库文件损坏，已忽略");
-            return Ok(HashMap::new());
+            eprintln!("[secret_vault] 凭据库文件损坏，拒绝读写以防覆盖原数据");
+            return Err(
+                "凭据库文件已损坏，已拒绝读写以保护原数据（请从备份恢复或确认后显式重建）"
+                    .to_string(),
+            );
         }
     };
     if file.version != VAULT_VERSION {
         eprintln!(
-            "[secret_vault] 凭据库版本不受支持（{}），已忽略",
+            "[secret_vault] 凭据库版本不受支持（{}），拒绝读写以防旧版覆盖新版数据",
             file.version
         );
-        return Ok(HashMap::new());
+        return Err(format!(
+            "凭据库版本不受支持（{}），已拒绝读写以防旧版本覆盖数据",
+            file.version
+        ));
     }
+    let input_len = file.entries.len();
     let mut map = HashMap::new();
     for entry in file.entries.into_iter().filter(entry_is_valid) {
         if map.len() >= MAX_ENTRIES {
             break;
         }
         map.insert(entry.id.clone(), entry);
+    }
+    if input_len > 0 && map.is_empty() {
+        return Err("凭据库内条目均无法通过当前版本校验，已拒绝写回以保护原数据".to_string());
     }
     Ok(map)
 }
@@ -393,8 +404,31 @@ fn persist_entries_to(path: &Path, entries: &HashMap<String, VaultEntry>) -> Res
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|_| "无法创建凭据库目录".to_string())?;
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &bytes).map_err(|_| "写入凭据库失败".to_string())?;
+    let tmp = path.with_file_name(format!(
+        ".secrets-{}-{}.tmp",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let write_result = (|| -> Result<(), String> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|_| "创建凭据库临时文件失败".to_string())?;
+        f.write_all(&bytes)
+            .map_err(|_| "写入凭据库失败".to_string())?;
+        f.sync_all().map_err(|_| "同步凭据库文件失败".to_string())?;
+        Ok(())
+    })();
+    if let Err(e) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if path.exists() {
+        // 写前保留上一份完好库备份（best-effort，绝不用备份自动覆盖原文件）
+        let bak = path.with_extension("json.bak");
+        let _ = std::fs::copy(path, &bak);
+    }
     std::fs::rename(&tmp, path).map_err(|_| {
         let _ = std::fs::remove_file(&tmp);
         "保存凭据库失败".to_string()
@@ -402,18 +436,8 @@ fn persist_entries_to(path: &Path, entries: &HashMap<String, VaultEntry>) -> Res
 }
 
 fn vault_dir() -> Option<PathBuf> {
-    if let Some(dir) = portable_data_dir() {
-        return Some(dir);
-    }
-    #[cfg(windows)]
-    {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|base| PathBuf::from(base).join("com.promptforge.desktop"))
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
+    // 与 WebView/stream/assembly 共用同一个统一数据根，消除 QA-07 回落分裂
+    app_data_dir()
 }
 
 fn vault_path() -> Result<PathBuf, String> {
@@ -429,6 +453,109 @@ fn vault_lock() -> std::sync::MutexGuard<'static, ()> {
         .get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 跨进程排他写锁（OS 级文件锁，由 OS 在句柄关闭/进程退出时自动释放）。
+/// 必须在持有 vault_lock() 进程内互斥锁之后调用（统一锁序：进程 Mutex → OS 文件锁）。
+/// 说明：不使用 std::fs::File::lock（Rust 1.89 才稳定，超出 MSRV 1.77.2），
+/// 改为与 single_instance.rs 一致的零新依赖系统 FFI 实现（Windows LockFileEx / Unix flock）。
+fn acquire_vault_file_lock(path: &Path) -> Result<std::fs::File, String> {
+    let lock_path = path.with_extension("lock");
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|_| "无法创建凭据库锁目录".to_string())?;
+    }
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        // 锁文件不存业务数据，显式 truncate(false) 防 clippy suspicious_open_options 且避免误清
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|_| "无法打开凭据库锁文件".to_string())?;
+    lock_file_exclusive(&f).map_err(|_| "获取凭据库跨进程写锁失败".to_string())?;
+    Ok(f)
+}
+
+#[cfg(windows)]
+fn lock_file_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        h_event: *mut core::ffi::c_void,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            h_file: *mut core::ffi::c_void,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_number_of_bytes_to_lock_low: u32,
+            n_number_of_bytes_to_lock_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+    let mut overlapped = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        h_event: std::ptr::null_mut(),
+    };
+    // SAFETY: file 在调用期间存活；同步句柄（未带 FILE_FLAG_OVERLAPPED）配零初始化 OVERLAPPED 阻塞等待锁，
+    // 不设置 LOCKFILE_FAIL_IMMEDIATELY；锁在文件句柄关闭（File drop）时由 OS 释放。
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            1,
+            0,
+            &mut overlapped,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn lock_file_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    const LOCK_EX: i32 = 2;
+    #[link(name = "c")]
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+
+    loop {
+        // SAFETY: file 在调用期间存活，as_raw_fd 有效；flock 不持有任何指针，关闭 fd 自动解锁。
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn lock_file_exclusive(_file: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn status_of(entry: &VaultEntry, broken: bool) -> VaultStatus {
@@ -552,6 +679,7 @@ fn set_in_file(
     validate_secret_value(mode, value)?;
     let entry = seal_entry(id, mode, &binding, value)?;
     let _guard = vault_lock();
+    let _file_lock = acquire_vault_file_lock(path)?;
     let mut entries = load_entries_from(path)?;
     if !entries.contains_key(id) && entries.len() >= MAX_ENTRIES {
         return Err("凭据库条目数已达上限".to_string());
@@ -564,6 +692,7 @@ fn set_in_file(
 fn delete_in_file(path: &Path, id: &str) -> Result<(), String> {
     validate_id(id)?;
     let _guard = vault_lock();
+    let _file_lock = acquire_vault_file_lock(path)?;
     let mut entries = load_entries_from(path)?;
     if entries.remove(id).is_some() {
         persist_entries_to(path, &entries)?;
@@ -573,6 +702,7 @@ fn delete_in_file(path: &Path, id: &str) -> Result<(), String> {
 
 fn clear_in_file(path: &Path) -> Result<(), String> {
     let _guard = vault_lock();
+    let _file_lock = acquire_vault_file_lock(path)?;
     let entries = load_entries_from(path)?;
     if entries.is_empty() {
         return Ok(());
@@ -613,8 +743,24 @@ fn import_legacy_in_file(
         let entries = load_entries_from(path)?;
         if let Some(existing) = entries.get(id) {
             let same = existing.mode == mode && entry_binding(existing) == binding;
-            if same && open_secret(existing).is_ok() {
-                return Ok(status_of(existing, false));
+            if same {
+                // 只有解密出的明文也一致才可免确认幂等返回；同绑定不同内容需经确认后覆盖或拒绝保留原值
+                if let Ok(raw) = hex_decode(cipher_hex) {
+                    if let Ok(pt) = dpapi::unprotect(&raw) {
+                        if let (Ok(incoming), Ok(saved)) =
+                            (String::from_utf8(pt), open_secret(existing))
+                        {
+                            let norm_in = if mode == "passphrase" {
+                                incoming.trim()
+                            } else {
+                                &incoming
+                            };
+                            if norm_in == saved {
+                                return Ok(status_of(existing, false));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -636,6 +782,7 @@ fn import_legacy_in_file(
     validate_secret_value(mode, &value)?;
     let entry = seal_entry(id, mode, &binding, &value)?;
     let _guard = vault_lock();
+    let _file_lock = acquire_vault_file_lock(path)?;
     let mut entries = load_entries_from(path)?;
     if !entries.contains_key(id) && entries.len() >= MAX_ENTRIES {
         return Err("凭据库条目数已达上限".to_string());
@@ -648,43 +795,14 @@ fn import_legacy_in_file(
 /// 原生确认：把旧凭据绑定到某主机。默认按钮「否」，fail-closed；非 Windows 直接拒绝。
 #[cfg(windows)]
 fn confirm_legacy_binding(id: &str, binding: &SecretBinding) -> bool {
-    use std::ffi::c_void;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn MessageBoxW(
-            hwnd: *mut c_void,
-            lp_text: *const u16,
-            lp_caption: *const u16,
-            u_type: u32,
-        ) -> i32;
-    }
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-    const MB_YESNO: u32 = 0x4;
-    const MB_ICONWARNING: u32 = 0x30;
-    const MB_DEFBUTTON2: u32 = 0x100;
-    const MB_TOPMOST: u32 = 0x40000;
-    const MB_SETFOREGROUND: u32 = 0x10000;
-    const IDYES: i32 = 6;
-
     let origin = binding.origin();
     eprintln!("[secret_vault] 请求迁移旧凭据 {id} → {origin}");
     let text = format!(
         "PromptForge 需要将已保存的旧凭据（{id}）迁入本机安全凭据库，并绑定到以下主机：\n\n{origin}\n\n凭据明文不会显示，也不会进入网页；只有请求发往该主机时才会由应用附加。\n\n只有在你本人刚刚升级或配置了该 WebDAV 主机时才点「是」。\n若非你本人操作，请点「否」（默认按钮）。"
     );
-    let text_w = wide(&text);
-    let cap_w = wide("PromptForge 凭据迁移确认");
-    let r = unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text_w.as_ptr(),
-            cap_w.as_ptr(),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
-        )
-    };
-    let granted = r == IDYES;
+    // M-030：共用 native_confirm.rs 的原生确认 FFI 与默认拒绝常量（不再整段复制）
+    let granted =
+        crate::native_confirm::message_box_yesno_default_no(&text, "PromptForge 凭据迁移确认");
     eprintln!(
         "[secret_vault] 旧凭据 {id} → {origin} 用户{}",
         if granted { "同意" } else { "拒绝" }
@@ -930,6 +1048,8 @@ mod tests {
     fn cleanup(path: &Path) {
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(path.with_extension("json.tmp"));
+        let _ = std::fs::remove_file(path.with_extension("json.bak"));
+        let _ = std::fs::remove_file(path.with_extension("lock"));
     }
 
     fn header_map(pairs: &[(&str, &str)]) -> reqwest::header::HeaderMap {
@@ -1130,9 +1250,9 @@ mod tests {
         assert_eq!(loaded.get("webdav:password").unwrap().sealed, "00ff");
         assert_eq!(loaded.get("webdav:password").unwrap().updated_at, 123);
 
-        // 损坏 JSON：不 panic、视为空库
+        // 损坏 JSON：不 panic、返回 Err 拒绝读写（严禁当作空库覆盖写回）
         std::fs::write(&path, b"{not json").unwrap();
-        assert!(load_entries_from(&path).unwrap().is_empty());
+        assert!(load_entries_from(&path).is_err());
 
         // 非法条目被过滤
         std::fs::write(
@@ -1149,6 +1269,114 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert!(loaded.contains_key("webdav:password"));
 
+        cleanup(&path);
+    }
+
+    #[test]
+    fn vault_corrupt_and_version_mismatch_never_overwrite_file() {
+        let path = temp_vault_path("protect");
+        cleanup(&path);
+        let mut map = HashMap::new();
+        for id in ["webdav:password", "webdav:headers"] {
+            map.insert(
+                id.to_string(),
+                VaultEntry {
+                    id: id.to_string(),
+                    mode: "basic".to_string(),
+                    scheme: "https".to_string(),
+                    host: "dav.example.com".to_string(),
+                    port: 443,
+                    sealed: "00ff".to_string(),
+                    updated_at: 123,
+                },
+            );
+        }
+        persist_entries_to(&path, &map).unwrap();
+
+        // 1) 损坏 JSON：写入新凭据必须返回 Err，且原文件字节完全不变
+        std::fs::write(&path, b"{corrupted-vault").unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let r = set_in_file(
+            &path,
+            "bearer:token",
+            "new-tok",
+            "bearer",
+            "https://api.example.com",
+        );
+        assert!(r.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // 2) 更高版本 v2：旧二进制写入不得覆盖或把版本号改回 v1
+        std::fs::write(&path, b"{\"version\":2,\"entries\":[\"dummy\"]}").unwrap();
+        // 上面的 entries 形状非法会先报损坏 Err；下面写合法形状但 version=2 测版本分支
+        let v2 = r#"{"version":2,"entries":[{"id":"webdav:password","mode":"basic","scheme":"https","host":"dav.example.com","port":443,"sealed":"00ff","updated_at":1}]}"#;
+        std::fs::write(&path, v2).unwrap();
+        let v2_before = std::fs::read(&path).unwrap();
+        let r2 = set_in_file(
+            &path,
+            "bearer:token",
+            "new-tok",
+            "bearer",
+            "https://api.example.com",
+        );
+        assert!(r2.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), v2_before);
+        cleanup(&path);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn vault_bak_backup_and_same_origin_different_plaintext_reconfirm() {
+        let path = temp_vault_path("bak");
+        cleanup(&path);
+        set_in_file(
+            &path,
+            "webdav:password",
+            "first-pw",
+            "basic",
+            "https://dav.example.com",
+        )
+        .unwrap();
+        set_in_file(
+            &path,
+            "webdav:password",
+            "second-pw",
+            "basic",
+            "https://dav.example.com",
+        )
+        .unwrap();
+        assert!(
+            path.with_extension("json.bak").exists(),
+            "第二次写应生成 .bak 备份"
+        );
+
+        // 同 id 同来源不同明文：不得冒充幂等返回成功（未经确认时返回 Err 且原值不变）
+        let different = hex_encode(&dpapi::protect(b"different-pw").unwrap());
+        let denied = import_legacy_in_file(
+            &path,
+            "webdav:password",
+            &different,
+            "basic",
+            "https://dav.example.com",
+            &|_, _| false,
+        );
+        assert!(denied.is_err());
+        assert_eq!(
+            load_auth_refs_from(&path, &["webdav:password".to_string()]).unwrap()[0].secret,
+            "second-pw"
+        );
+
+        // 明文一致的密文：免确认幂等返回
+        let same = hex_encode(&dpapi::protect(b"second-pw").unwrap());
+        assert!(import_legacy_in_file(
+            &path,
+            "webdav:password",
+            &same,
+            "basic",
+            "https://dav.example.com",
+            &|_, _| panic!("明文一致时不应再确认"),
+        )
+        .is_ok());
         cleanup(&path);
     }
 
@@ -1535,5 +1763,29 @@ mod tests {
             updated_at: 1,
         };
         assert!(entry_is_valid(&bearer));
+    }
+
+    #[test]
+    fn n93_vault_file_lock_releases_on_drop_and_does_not_truncate() {
+        let path = temp_vault_path("n93_lock");
+        let lock_path = path.with_extension("lock");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&lock_path, b"KEEP-LOCK-CONTENT").unwrap();
+
+        let guard1 = acquire_vault_file_lock(&path).expect("first lock should succeed");
+        drop(guard1);
+
+        // drop(guard1) 后再次加锁必须能拿到（验证 OS 锁随 File drop 释放而非泄漏占用）。
+        // 注意：Windows LockFileEx 持有期间不允许其它句柄读被锁字节，故在释放后再读内容。
+        let guard2 = acquire_vault_file_lock(&path).expect("lock must be released after drop");
+        drop(guard2);
+
+        let content = std::fs::read(&lock_path).expect("lock released, file readable");
+        assert_eq!(
+            content, b"KEEP-LOCK-CONTENT",
+            "open with create must not truncate existing lock file"
+        );
+        let _ = std::fs::remove_file(&lock_path);
+        cleanup(&path);
     }
 }

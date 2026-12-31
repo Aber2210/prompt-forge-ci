@@ -1,5 +1,6 @@
 import { useEffect, useRef, type RefObject } from 'react'
 import { nextFocusIndex, tabbableIn, type TabbableInfo } from '../lib/focus.ts'
+import { isTopOverlayLayer, pushOverlayLayer, removeOverlayLayer } from '../lib/overlay-stack.ts'
 
 /** 可能可聚焦的候选元素（最终由 focus.tabbableIn 纯函数按元素特征筛选） */
 const CANDIDATE_SELECTOR =
@@ -44,8 +45,13 @@ export function useDialogFocus(open: boolean, dialogRef: RefObject<HTMLElement |
   useEffect(() => {
     if (!open) return
     triggerRef.current = document.activeElement as HTMLElement | null
+    const layerToken = Symbol('overlay-layer')
+    pushOverlayLayer(layerToken)
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        // PM-03：只有最上层弹层响应 Escape，避免叠放 Modal/确认框一次按键连关多层
+        if (!isTopOverlayLayer(layerToken)) return
+        e.stopImmediatePropagation()
         onCloseRef.current()
         return
       }
@@ -70,6 +76,7 @@ export function useDialogFocus(open: boolean, dialogRef: RefObject<HTMLElement |
       ;(auto ?? list[0])?.focus()
     }, 50)
     return () => {
+      removeOverlayLayer(layerToken)
       window.removeEventListener('keydown', onKey)
       clearTimeout(t)
       triggerRef.current?.focus?.()

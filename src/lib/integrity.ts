@@ -64,7 +64,7 @@ export function normalizeIncomingPrompt<
   const content = typeof raw.content === 'string' ? raw.content : String(raw.content ?? '')
   const negative = typeof raw.negative === 'string' ? raw.negative : ''
   // messages 参与指纹：远端可能带来「同标题同正文、多轮内容不同」的 chat，
-  // 不纳入就会把它们算成同一条。这里做最小形状归一，与 parseSyncBundle 的口径一致。
+  // 不纳入就会把它们算成同一条。这里做最小形状归一，与 parseSyncBundleDetailed 的口径一致。
   const messages = Array.isArray(raw.messages)
     ? raw.messages
         .filter((m): m is Record<string, unknown> => !!m && typeof m === 'object')
@@ -81,7 +81,7 @@ export function normalizeIncomingPrompt<
 
 /**
  * 批量归一化：返回修正后的数组 + 修正条数。
- * 供 parseSyncBundle / restoreSnapshot 调用。
+ * 供 parseSyncBundleDetailed / restoreSnapshot 调用。
  */
 export function normalizeIncomingPrompts<T extends { title?: unknown; content?: unknown; contentHash?: unknown }>(
   raws: T[],

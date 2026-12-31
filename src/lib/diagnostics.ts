@@ -11,6 +11,7 @@ import { RUNTIME } from './platform.ts'
 export const APP_VERSION = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : 'dev'
 
 const KEY = 'pf:diag'
+let globalHandlersInstalled = false
 const MAX_ENTRIES = 200
 const MAX_LEN = 2000
 
@@ -53,13 +54,23 @@ export function recordDiag(level: DiagEntry['level'], msg: unknown, stack?: stri
   persist([...load(), entry])
 }
 
-/** 安装全局异常捕获：uncaught error + unhandled promise rejection */
+/** 良性取消类拒绝（用户取消请求/生成的 AbortError 等）：不弹全局错误 toast，也不落 error 诊断 */
+export function isBenignRejection(reason: unknown): boolean {
+  if (!reason || typeof reason !== 'object') return false
+  const name = (reason as { name?: unknown }).name
+  return name === 'AbortError' || name === 'GenerationCanceledError'
+}
+
+/** 安装全局异常捕获：uncaught error + unhandled promise rejection（幂等，重复调用不叠加监听） */
 export function installGlobalHandlers(): void {
+  if (globalHandlersInstalled) return
+  globalHandlersInstalled = true
   window.addEventListener('error', (e) => {
     recordDiag('error', e.message || '未知错误', e.error instanceof Error ? e.error.stack : undefined)
   })
   window.addEventListener('unhandledrejection', (e) => {
     const r = e.reason
+    if (isBenignRejection(r)) return
     recordDiag('error', r instanceof Error ? r.message : String(r), r instanceof Error ? r.stack : undefined)
   })
 }

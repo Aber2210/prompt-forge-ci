@@ -124,8 +124,11 @@ export function BatchDialog({
     }
   }, [open])
 
-  const opts: BatchOptions = { keyframes, clips, pauseAfterKeyframes: pause }
-  const plan = useMemo(() => planGenerationBatch(shots, assets, opts), [shots, assets, keyframes, clips, lang])
+  const opts = useMemo<BatchOptions>(
+    () => ({ keyframes, clips, pauseAfterKeyframes: pause }),
+    [keyframes, clips, pause],
+  )
+  const plan = useMemo(() => planGenerationBatch(shots, assets, opts, lang), [shots, assets, opts, lang])
   const willRun = pause ? plan.keyframes.length : plan.keyframes.length + plan.clips.length
   const skipped = plan.warnings.length + (pause ? plan.clips.length : 0)
 

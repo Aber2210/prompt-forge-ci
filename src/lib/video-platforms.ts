@@ -422,7 +422,7 @@ const mjVideo: VideoPlatform = {
 
     return {
       prompt: `${head}${body} ${flags.join(' ')}`.trim(),
-      params: '--video 开启视频生成',
+      params: '--video',
       tips: [
         '参数仍放在提示词末尾，--motion low/high 控制运动幅度。',
         '需要指定结束画面时用 --end 传一张尾帧图。',

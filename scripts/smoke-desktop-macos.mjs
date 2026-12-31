@@ -408,7 +408,10 @@ async function main() {
 
   const resolved = resolveAppExecutable()
   const exe = resolved.exe
-  dataDir = path.join(path.dirname(exe), 'data')
+  // PM-13：macOS 使用标准应用支持目录（~/Library/Application Support/...）而非 .app 内 data/；
+  // 用隔离临时 HOME 启动被测应用，既验证标准路径解析又确保清理不碰用户真实 Library。
+  const smokeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'pf-mac-home-'))
+  dataDir = path.join(smokeHome, 'Library', 'Application Support', 'com.promptforge.desktop')
   const usingOverride = Boolean((process.env.PF_DESKTOP_BIN || '').trim())
   const plist = path.join(APP_DIR, 'Contents', 'Info.plist')
   const bundleOk = usingOverride
@@ -426,7 +429,7 @@ async function main() {
   // 2) 清理测试 data 目录并直接启动 .app 可执行文件（获取 PID / stdout / stderr）
   dataDirTouched = true
   await fsp.rm(dataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 }).catch(() => {})
-  const childEnv = { ...process.env }
+  const childEnv = { ...process.env, HOME: smokeHome }
   appProc = spawn(exe, [], { cwd: ROOT, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] })
   appProc.stdout?.on('data', (d) => {
     appStdout = (appStdout + String(d)).slice(-4000)

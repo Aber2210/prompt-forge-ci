@@ -1,8 +1,8 @@
 import { useState } from 'react'
 import { Eye, EyeOff, Server } from 'lucide-react'
 import type { WebdavConfig } from '../../lib/types.ts'
-import { cn, isPlainHttpUrl } from '../../lib/utils.ts'
-import { DATA_FILE } from '../../lib/webdav.ts'
+import { cn } from '../../lib/utils.ts'
+import { DATA_FILE, hasPlainHttpWebdavTransport } from '../../lib/webdav.ts'
 import { HAS_NATIVE_HTTP } from '../../lib/http.ts'
 import type { I18nKey } from '../../lib/i18n.ts'
 import { Checkbox, Input, Label, Select } from '../ui.tsx'
@@ -47,7 +47,7 @@ export function WebdavConnectionForm({ cfg, onChange, allowPrivate, onToggleAllo
   const set = onChange
   const { t } = useI18n()
   // 非环回 http:// 明文传输：账号密码以 Basic Auth 明文过网，保存/测试前二次确认
-  const isPlainHttp = isPlainHttpUrl(cfg.url)
+  const isPlainHttp = hasPlainHttpWebdavTransport(cfg)
 
   return (
     <>

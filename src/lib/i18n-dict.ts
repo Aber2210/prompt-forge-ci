@@ -157,6 +157,11 @@ export const zh = {
   'onboarding.step2.li2': '切换视图（全部 / 收藏 / 归档 / 回收站）',
   'onboarding.step2.li3': '打开同步、设置、统计面板',
   'onboarding.step2.p4': '这是最快的入口，值得记住。',
+  'onboarding.stepImport.title': '导入与变量使用',
+  'onboarding.stepImport.p1':
+    '点「导入」支持 JSON / CSV / Markdown / YAML 文件、网页 URL 或粘贴文本；常用来源可保存为「源」订阅自动同步。',
+  'onboarding.stepImport.p2': '正文里的双大括号变量会在「使用」面板自动生成输入框：填好值即可复制或试跑，例如',
+  'onboarding.stepImport.p3': '常用的一组变量取值可「保存为预设」下次直接套用；改动自动保存并保留版本历史。',
   'onboarding.step3.title': '数据在你手里，也能上云',
   'onboarding.step3.p1': '所有数据默认只存在本机浏览器里（IndexedDB），不上传任何服务器。',
   'onboarding.step3.p2':
@@ -232,6 +237,8 @@ export const zh = {
   'import.toast.fetchFailedDesktop': '获取失败：{msg}。请检查地址与网络。',
   'import.toast.fetchFailedProxy': '获取失败：{msg}。可尝试切换代理模式。',
   'import.toast.parseFailed': '解析失败：{msg}',
+  'import.toast.urlChangedRefetch': '链接已修改，请先重新抓取当前链接再保存为源',
+  'import.toast.parseSkippedLines': 'JSONL 有 {count} 行解析失败已跳过',
   'import.defaultSourceName': '云端源',
   'import.bundle.title': '备份包体检 · {name}',
   'import.bundle.desc':
@@ -331,11 +338,15 @@ export const zh = {
   'export.scope.all': '全部条目（{count} 条，含归档 / 回收站）',
   'export.scope.warn':
     '当前只导出 {scoped} / {total} 条。作为备份使用时请选择「全部条目」， 否则其余条目不会进入备份包。',
-  'export.format.json': 'JSON（PromptForge 备份包：提示词 / 分组 / 源 / 视频项目；不含资产文件与版本历史）',
+  'export.format.json': 'JSON（PromptForge 备份包：提示词 / 分组 / 源 / 视频项目；默认含版本历史，不含媒体资产文件）',
   'export.format.csv': 'CSV（Excel 可直接打开）',
   'export.format.markdown': 'Markdown（按分组分章节，便于阅读分享）',
   'export.withVersions': '包含版本历史',
   'export.withVersionsHint': '体积可能明显增大；不勾选则只备份当前内容，还原时保留现有历史。',
+  'export.csvLossyHint':
+    '交换格式提示（非完整备份）：CSV 默认 11 列不含多轮 messages、变量与评分，params 与 pipeline 不在可选列中；恢复完整数据请用 JSON 备份。',
+  'export.mdLossyHint':
+    '交换格式提示（非完整备份）：Markdown 供 Obsidian/阅读器交换，回导会把标题、标签与消息段混入正文（不勾 frontmatter 还会丢标签/类型）；恢复完整数据请用 JSON 备份。',
   'export.passphrase': '加密口令（可选）',
   'export.passphrasePlaceholder': '留空则导出明文备份包',
   'export.passphraseHint':
@@ -356,16 +367,16 @@ export const zh = {
   'webdav.toast.restored': '已恢复',
   'webdav.toast.restoredUnsigned': '已恢复（未验签，风险自担）',
   'webdav.confirm.plainHttpSave':
-    '该 WebDAV 地址使用 http:// 明文传输，账号密码会以 Basic Auth 明文经过网络，同网络设备可能嗅探到。确定仍要保存？',
+    '直连地址或代理链路使用非环回 http:// 明文传输，账号密码会以 Basic Auth 明文经过网络，同网络设备可能嗅探到。确定仍要保存？',
   'webdav.confirm.plainHttpTest':
-    '该 WebDAV 地址使用 http:// 明文传输，测试连接会以 Basic Auth 明文发送账号密码。确定继续？',
+    '直连地址或代理链路使用非环回 http:// 明文传输，测试连接会以 Basic Auth 明文发送账号密码。确定继续？',
   'webdav.confirm.plainHttpSync':
-    '该 WebDAV 地址使用 http:// 明文传输，同步会以 Basic Auth 明文发送账号密码。确定继续？',
+    '直连地址或代理链路使用非环回 http:// 明文传输，同步会以 Basic Auth 明文发送账号密码。确定继续？',
   'webdav.confirm.push':
     '「以本地覆盖远端」会用当前浏览器的全部数据替换远端文件，其他设备上的增量改动会丢失。确定继续？',
   'webdav.confirm.pull':
     '「拉取远端」会合并远端与本地数据：本地独有的条目保留、较新的改动本地胜出，不会被远端覆盖。确定继续？',
-  'webdav.confirm.clearCreds': '清除已保存的 WebDAV 密码与自定义请求头？清除后需重新输入才能同步。',
+  'webdav.confirm.clearCreds': '清除已保存的 WebDAV 密码、自定义请求头与同步口令？清除后需重新输入才能同步。',
   'webdav.confirm.restore': '用备份 {name} 覆盖当前本地数据？',
   'webdav.confirm.unsigned': '备份「{name}」未签名。继续恢复会跳过验签，可能恢复被篡改的数据。仅在确认来源可信时继续。',
   'webdav.test.ok': '连接成功 · {dir}（目录内 {entries} 项，读写正常）',
@@ -404,7 +415,7 @@ export const zh = {
   'webdav.section.server': '服务器',
   'webdav.server.url': 'WebDAV 地址',
   'webdav.server.plainHttpWarn':
-    'http:// 明文传输：账号与密码会以 Basic Auth 明文经过网络，建议改用 https://（保存/测试时也会二次确认）',
+    '直连地址或本地代理链路为非环回 http:// 明文传输：账号密码会以 Basic Auth 明文经过网络，建议改用 https://（保存/测试时也会二次确认）',
   'webdav.server.allowPrivate': '允许访问内网 / 私网地址（NAS 等局域网 WebDAV；默认关闭，防恶意链接探测本机服务）',
   'webdav.server.remoteDir': '远程目录',
   'webdav.server.dataFile': '数据文件',
@@ -492,6 +503,49 @@ export const zh = {
   'sources.toast.added': '已添加源',
   'sources.toast.syncPartial': '{ok}/{total} 个源同步成功；失败：{names}',
   'sources.toast.syncAllDone': '全部同步完成（{count} 个源）',
+  'export.csvCol.title': '标题',
+  'export.csvCol.type': '类型',
+  'export.csvCol.content': '正文',
+  'export.csvCol.negative': '负向提示词',
+  'export.csvCol.description': '描述',
+  'export.csvCol.tags': '标签',
+  'export.csvCol.group': '分组',
+  'export.csvCol.model': '模型',
+  'export.csvCol.favorite': '收藏',
+  'export.csvCol.usageCount': '使用次数',
+  'export.csvCol.updatedAt': '更新时间',
+  'export.csvCol.status': '状态',
+  'export.csvCol.pinned': '置顶',
+  'export.csvCol.rating': '评分',
+  'export.csvCol.notes': '备注',
+  'export.csvCol.variables': '变量',
+  'export.csvCol.messages': '对话消息',
+  'export.csvCol.createdAt': '创建时间',
+  'export.csvCol.author': '作者',
+  'webdav.msg.syncing': '正在同步…',
+  'webdav.msg.initRemoteCount': '已初始化远端（{count} 条）',
+  'webdav.msg.initRemote': '已初始化远端',
+  'webdav.msg.overwriteRemote': '已用本地覆盖远端',
+  'webdav.msg.uploaded': '已上传',
+  'webdav.msg.pullDetail': '已拉取：新增/更新 {pulled}，清理 {deleted}',
+  'webdav.msg.pulled': '已拉取',
+  'webdav.msg.mergedConcurrentDetail': '检测到并发修改，已二次合并（拉取 {count}）',
+  'webdav.msg.mergedConcurrent': '已合并并发修改',
+  'webdav.msg.syncDone': '同步完成：拉取 {pulled} · 上传 {pushed} · 清理 {deleted}',
+  'webdav.msg.conflictsSuffix': ' · 同分冲突 {count}',
+  'webdav.msg.syncFailed': '同步失败',
+  'webdav.msg.lastSyncAt': '上次同步 {time}',
+  'sources.lastSyncStats': '新增 {added}，更新 {updated}，跳过 {skipped}',
+  'sources.lastSyncConflicts': '，本地已改保留 {count}',
+  'sources.lastSyncPruned': '，移入回收站 {count}',
+  'sources.lastSyncCrossSkipped': '，跨源重复 {count}',
+  'sources.policy.title': '同步策略与定时',
+  'sources.policy.autoSyncLabel': '定时自动同步启用的源',
+  'sources.policy.intervalLabel': '间隔',
+  'sources.policy.intervalMinutes': '{min} 分钟',
+  'sources.policy.pruneLabel': '远端移除的源条目自动移入回收站（默认关闭：只增改不删本地）',
+  'sources.policy.hint':
+    '默认策略：远端删除不会移除本地条目；可勾选上方选项开启自动移入回收站。定时任务跨标签互斥执行。',
   'sources.toast.noEnabled': '没有启用的源',
   'sources.toast.headersMigrationFailed': '已保存的源请求头无法迁移或解密，请重新输入',
 
@@ -522,6 +576,11 @@ export const zh = {
   'safety.auto.every': '每',
   'safety.auto.snapshotNow': '立即快照',
   'safety.snapshot.failed': '快照失败',
+  'safety.dataDir.title': '当前数据目录',
+  'safety.dataDir.modePortable': '便携模式（跟随程序目录）',
+  'safety.dataDir.modeStandard': '标准应用数据目录',
+  'safety.dataDir.fallbackHint':
+    '程序所在目录只读或不可便携，已统一回落到系统标准数据目录；所有数据（含下载/拼接）均存放在上述同一目录。',
   'safety.snapshot.writtenFile': '已写入本地镜像（{bytes}）',
   'safety.snapshot.writtenOpfs': '已写入 OPFS 快照（{bytes}），未绑定本地镜像文件',
   'safety.snapshot.lastPrefix': '上次快照：',
@@ -608,7 +667,7 @@ export const zh = {
   'safety.samples.confirm': '将删除 {count} 条带「示例」标签的提示词（写入墓碑，其他设备同步后也会删除）。确定？',
   'safety.samples.removed': '已移除 {removed} 条示例',
   'safety.restore.confirm':
-    '用「{label}」覆盖当前全部数据（提示词、分组、标签、源与项目/镜头）？当前数据会被替换，此操作不可撤销。',
+    '用「{label}」整库覆盖恢复（提示词、分组、标签、源与项目/镜头）？注意：快照后新增的本地条目会被删除、本地删除墓碑会被回滚，版本历史、运行记录与 OPFS 图片/视频文件不随快照恢复，此操作不可撤销。建议恢复前先导出 JSON 备份。',
   'safety.restore.failed': '恢复失败',
   'safety.restore.done': '已恢复 {imported} 条提示词',
   'safety.restore.doneWithVersions': '已恢复 {imported} 条提示词、{versions} 条版本',
@@ -664,6 +723,10 @@ export const zh = {
   'settings.shortcuts.fixed.escape': 'Esc',
   'settings.shortcuts.fixed.escapeDesc': '关闭弹窗 / 清空搜索',
   'settings.update.title': '关于与更新',
+  'settings.update.channelNotice':
+    '更新源：公开分发仓 Releases（当前 Windows 包使用自签证书签名，未导入根证书时可能出现 SmartScreen 提示）。',
+  'settings.update.manualOnlyNotice':
+    '当前为绿色便携版（非 NSIS 安装），不支持应用内自动更新；请前往 Releases 下载新版本手动覆盖升级。',
   'settings.update.check': '检查更新',
   'settings.update.checking': '检查中…',
   'settings.update.desktopOnlyTitle': '自动更新仅支持桌面端应用',
@@ -966,6 +1029,7 @@ export const zh = {
   'dialogs.conflicts.kind.project': '项目',
   'dialogs.conflicts.takeRemoteDone': '已改用远端版',
   'dialogs.conflicts.keepBothDone': '已保留两版',
+  'dialogs.conflicts.notApplied': '未执行写入，冲突留档已保留',
   'dialogs.conflicts.processFailed': '处理失败：{msg}',
   'dialogs.conflicts.loading': '正在读取冲突…',
   'dialogs.conflicts.emptyTitle': '没有待处理的冲突。',
@@ -1126,6 +1190,8 @@ export const zh = {
   'studio.project.deleteConfirm': '删除「{title}」及其全部分镜？此操作不可撤销。',
   'studio.project.deletedToast': '项目已删除',
   'studio.provider.title': '生成服务',
+  'beta.studioBanner':
+    '实验性参考实现（Beta）：云图像/视频与 LLM 规划接口未经真实厂商计费实测；Node 桥接与 ffmpeg 不随安装包分发需自备；镜头中的变量占位符不会自动替换，界面 $ 预算仅累加本地自报 cost（非厂商真实账单），运行记录、资产元数据与计划进度不随同步与快照备份。',
   'studio.provider.testing': '检查中…',
   'studio.provider.invalidEndpoint': '请先填写合法的服务端点地址再测试令牌',
   'studio.provider.serviceFailed': '服务返回失败',
@@ -1705,10 +1771,10 @@ export const en: Record<I18nKey, string> = {
   'onboarding.stepLabel': 'Step {n}',
   'onboarding.step1.title': 'Search beyond keywords',
   'onboarding.step1.p': 'The search box supports filter syntax and filters as you type:',
-  'onboarding.step1.codeGroup': 'group:painting',
+  'onboarding.step1.codeGroup': 'group:绘画',
   'onboarding.step1.li1': 'filter by group (use the full path for subgroups)',
-  'onboarding.step1.codeTag': 'tag:writing',
-  'onboarding.step1.codeHash': '#writing',
+  'onboarding.step1.codeTag': 'tag:写作',
+  'onboarding.step1.codeHash': '#写作',
   'onboarding.step1.li2': 'filter by tag',
   'onboarding.step1.vars': ' (with variables)',
   'onboarding.step1.sep': ', ',
@@ -1724,6 +1790,13 @@ export const en: Record<I18nKey, string> = {
   'onboarding.step2.li2': 'Switch views (All / Favorites / Archived / Trash)',
   'onboarding.step2.li3': 'Open sync, settings, and stats panels',
   'onboarding.step2.p4': 'It is the fastest way in — worth remembering.',
+  'onboarding.stepImport.title': 'Import and use variables',
+  'onboarding.stepImport.p1':
+    'Import JSON, CSV, Markdown or YAML files, fetch a URL or paste text; save frequent feeds as Sources for automatic sync.',
+  'onboarding.stepImport.p2':
+    'Double-brace variables in the prompt become input fields in the Use panel so you can fill and copy or run, e.g.',
+  'onboarding.stepImport.p3':
+    'Save a set of variable values as a Preset to reuse next time. Edits are auto-saved with version history.',
   'onboarding.step3.title': 'Your data stays yours — and can go to the cloud',
   'onboarding.step3.p1':
     'By default all data lives only in this browser (IndexedDB) and is never uploaded to any server.',
@@ -1802,6 +1875,8 @@ export const en: Record<I18nKey, string> = {
   'import.toast.fetchFailedDesktop': 'Fetch failed: {msg}. Check the URL and network.',
   'import.toast.fetchFailedProxy': 'Fetch failed: {msg}. Try switching the proxy mode.',
   'import.toast.parseFailed': 'Parse failed: {msg}',
+  'import.toast.urlChangedRefetch': 'The URL changed; fetch the current URL again before saving it as a source',
+  'import.toast.parseSkippedLines': '{count} JSONL lines failed to parse and were skipped',
   'import.defaultSourceName': 'Cloud source',
   'import.bundle.title': 'Backup check · {name}',
   'import.bundle.desc':
@@ -1904,12 +1979,16 @@ export const en: Record<I18nKey, string> = {
   'export.scope.warn':
     'Only exporting {scoped} / {total} items. For backups choose "All items", otherwise the rest will not be included in the bundle.',
   'export.format.json':
-    'JSON (PromptForge backup bundle: prompts / groups / sources / video projects; excludes asset files and version history)',
+    'JSON (PromptForge backup bundle: prompts / groups / sources / video projects; includes version history by default; excludes media asset files)',
   'export.format.csv': 'CSV (opens directly in Excel)',
   'export.format.markdown': 'Markdown (grouped into sections, easy to read and share)',
   'export.withVersions': 'Include version history',
   'export.withVersionsHint':
     'Size may grow noticeably; if unchecked, only current content is backed up and existing history is kept on restore.',
+  'export.csvLossyHint':
+    'Exchange format (not a full backup): default 11 CSV columns omit chat messages, variables and rating, and params/pipeline are not selectable columns. Use JSON backup for full restore.',
+  'export.mdLossyHint':
+    'Exchange format (not a full backup): Markdown is for Obsidian/readers; re-importing mixes headings, tags and message text into the body (and loses tags/type without frontmatter). Use JSON backup for full restore.',
   'export.passphrase': 'Encryption passphrase (optional)',
   'export.passphrasePlaceholder': 'Leave blank to export a plaintext bundle',
   'export.passphraseHint':
@@ -1931,17 +2010,17 @@ export const en: Record<I18nKey, string> = {
   'webdav.toast.restored': 'Restored',
   'webdav.toast.restoredUnsigned': 'Restored (unverified signature, use at your own risk)',
   'webdav.confirm.plainHttpSave':
-    'This WebDAV URL uses plaintext http://; your username and password will cross the network in plaintext via Basic Auth and may be sniffed by devices on the same network. Save anyway?',
+    'The direct or proxy link uses plaintext http://; your username and password will cross the network in plaintext via Basic Auth and may be sniffed by devices on the same network. Save anyway?',
   'webdav.confirm.plainHttpTest':
-    'This WebDAV URL uses plaintext http://; testing the connection will send your username and password in plaintext via Basic Auth. Continue?',
+    'The direct or proxy link uses plaintext http://; testing the connection will send your username and password in plaintext via Basic Auth. Continue?',
   'webdav.confirm.plainHttpSync':
-    'This WebDAV URL uses plaintext http://; syncing will send your username and password in plaintext via Basic Auth. Continue?',
+    'The direct or proxy link uses plaintext http://; syncing will send your username and password in plaintext via Basic Auth. Continue?',
   'webdav.confirm.push':
     '"Overwrite remote with local" replaces the remote file with all data from this browser; incremental changes from other devices will be lost. Continue?',
   'webdav.confirm.pull':
     '"Pull remote" merges remote and local data: items unique to local are kept and newer changes win locally, so local data will not be overwritten by remote. Continue?',
   'webdav.confirm.clearCreds':
-    'Clear the saved WebDAV password and custom headers? You will need to enter them again to sync.',
+    'Clear the saved WebDAV password, custom headers, and sync passphrase? You will need to enter them again to sync.',
   'webdav.confirm.restore': 'Overwrite current local data with backup {name}?',
   'webdav.confirm.unsigned':
     'Backup "{name}" is not signed. Continuing will skip signature verification and may restore tampered data. Continue only if you trust the source.',
@@ -1985,7 +2064,7 @@ export const en: Record<I18nKey, string> = {
   'webdav.section.server': 'Server',
   'webdav.server.url': 'WebDAV URL',
   'webdav.server.plainHttpWarn':
-    'Plaintext http://: username and password cross the network via Basic Auth; prefer https:// (you will also be asked to confirm when saving/testing)',
+    'Plaintext http:// on direct or proxy link: username and password cross the network via Basic Auth; prefer https:// (confirmed when saving/testing)',
   'webdav.server.allowPrivate':
     'Allow intranet / private addresses (LAN WebDAV such as NAS; off by default to prevent malicious links from probing local services)',
   'webdav.server.remoteDir': 'Remote directory',
@@ -2082,6 +2161,49 @@ export const en: Record<I18nKey, string> = {
   'sources.toast.added': 'Source added',
   'sources.toast.syncPartial': '{ok}/{total} sources synced; failed: {names}',
   'sources.toast.syncAllDone': 'All syncs complete ({count} sources)',
+  'export.csvCol.title': 'Title',
+  'export.csvCol.type': 'Type',
+  'export.csvCol.content': 'Content',
+  'export.csvCol.negative': 'Negative prompt',
+  'export.csvCol.description': 'Description',
+  'export.csvCol.tags': 'Tags',
+  'export.csvCol.group': 'Group',
+  'export.csvCol.model': 'Model',
+  'export.csvCol.favorite': 'Favorite',
+  'export.csvCol.usageCount': 'Uses',
+  'export.csvCol.updatedAt': 'Updated at',
+  'export.csvCol.status': 'Status',
+  'export.csvCol.pinned': 'Pinned',
+  'export.csvCol.rating': 'Rating',
+  'export.csvCol.notes': 'Notes',
+  'export.csvCol.variables': 'Variables',
+  'export.csvCol.messages': 'Messages',
+  'export.csvCol.createdAt': 'Created at',
+  'export.csvCol.author': 'Author',
+  'webdav.msg.syncing': 'Syncing…',
+  'webdav.msg.initRemoteCount': 'Initialized remote ({count} items)',
+  'webdav.msg.initRemote': 'Initialized remote',
+  'webdav.msg.overwriteRemote': 'Overwrote remote with local',
+  'webdav.msg.uploaded': 'Uploaded',
+  'webdav.msg.pullDetail': 'Pulled: added/updated {pulled}, cleaned {deleted}',
+  'webdav.msg.pulled': 'Pulled',
+  'webdav.msg.mergedConcurrentDetail': 'Concurrent changes detected; re-merged (pulled {count})',
+  'webdav.msg.mergedConcurrent': 'Merged concurrent changes',
+  'webdav.msg.syncDone': 'Sync complete: pulled {pulled} · pushed {pushed} · cleaned {deleted}',
+  'webdav.msg.conflictsSuffix': ' · conflicts {count}',
+  'webdav.msg.syncFailed': 'Sync failed',
+  'webdav.msg.lastSyncAt': 'Last sync {time}',
+  'sources.lastSyncStats': 'Added {added}, updated {updated}, skipped {skipped}',
+  'sources.lastSyncConflicts': ', kept {count} local edits',
+  'sources.lastSyncPruned': ', moved {count} to Trash',
+  'sources.lastSyncCrossSkipped': ', {count} cross-source duplicates',
+  'sources.policy.title': 'Sync policy & schedule',
+  'sources.policy.autoSyncLabel': 'Auto-sync enabled sources on a schedule',
+  'sources.policy.intervalLabel': 'Interval',
+  'sources.policy.intervalMinutes': '{min} min',
+  'sources.policy.pruneLabel': 'Move entries removed upstream to Trash (off by default: append/update only)',
+  'sources.policy.hint':
+    'By default upstream removals never delete local items; check the option above to move them to Trash instead. Scheduled runs use a cross-tab lock.',
   'sources.toast.noEnabled': 'No enabled sources',
   'sources.toast.headersMigrationFailed': 'Saved source headers cannot be migrated or decrypted; please re-enter them',
 
@@ -2114,6 +2236,11 @@ export const en: Record<I18nKey, string> = {
   'safety.auto.every': 'Every',
   'safety.auto.snapshotNow': 'Snapshot now',
   'safety.snapshot.failed': 'Snapshot failed',
+  'safety.dataDir.title': 'Current data directory',
+  'safety.dataDir.modePortable': 'Portable (follows app folder)',
+  'safety.dataDir.modeStandard': 'Standard app data folder',
+  'safety.dataDir.fallbackHint':
+    'App folder is read-only or non-portable; data has been consolidated into the standard OS data folder above (including downloads and assembly).',
   'safety.snapshot.writtenFile': 'Written to local mirror ({bytes})',
   'safety.snapshot.writtenOpfs': 'Written to OPFS snapshot ({bytes}); no local mirror file bound',
   'safety.snapshot.lastPrefix': 'Last snapshot: ',
@@ -2209,7 +2336,7 @@ export const en: Record<I18nKey, string> = {
     'Delete {count} prompts tagged "示例" (Sample)? Tombstones are written, so other devices will delete them after syncing. Continue?',
   'safety.samples.removed': 'Removed {removed} samples',
   'safety.restore.confirm':
-    'Overwrite all current data (prompts, groups, tags, sources, projects/shots) with "{label}"? Current data will be replaced and this cannot be undone.',
+    'Restore by overwriting all current data with "{label}" (prompts, groups, tags, sources, projects/shots)? Warning: items added locally after this snapshot will be deleted, local deletion tombstones will be rolled back, and version history, run records and OPFS media files are NOT restored. This cannot be undone. Export a JSON backup first.',
   'safety.restore.failed': 'Restore failed',
   'safety.restore.done': 'Restored {imported} prompts',
   'safety.restore.doneWithVersions': 'Restored {imported} prompts and {versions} versions',
@@ -2267,6 +2394,10 @@ export const en: Record<I18nKey, string> = {
   'settings.shortcuts.fixed.escape': 'Esc',
   'settings.shortcuts.fixed.escapeDesc': 'Close dialog / clear search',
   'settings.update.title': 'About & updates',
+  'settings.update.channelNotice':
+    'Update source: public distribution repository Releases (Windows builds use a self-signed certificate; SmartScreen may appear until the certificate is trusted).',
+  'settings.update.manualOnlyNotice':
+    'Portable build (non-NSIS): in-app auto-update is disabled. Download the new version from Releases and replace manually.',
   'settings.update.check': 'Check for updates',
   'settings.update.checking': 'Checking…',
   'settings.update.desktopOnlyTitle': 'Auto-update is only available in the desktop app',
@@ -2575,6 +2706,7 @@ export const en: Record<I18nKey, string> = {
   'dialogs.conflicts.kind.project': 'Project',
   'dialogs.conflicts.takeRemoteDone': 'Switched to remote version',
   'dialogs.conflicts.keepBothDone': 'Both versions kept',
+  'dialogs.conflicts.notApplied': 'Nothing was written; conflict record kept',
   'dialogs.conflicts.processFailed': 'Action failed: {msg}',
   'dialogs.conflicts.loading': 'Loading conflicts…',
   'dialogs.conflicts.emptyTitle': 'No pending conflicts.',
@@ -2749,6 +2881,8 @@ export const en: Record<I18nKey, string> = {
   'studio.project.deleteConfirm': 'Delete "{title}" and all its shots? This cannot be undone.',
   'studio.project.deletedToast': 'Project deleted',
   'studio.provider.title': 'Generation services',
+  'beta.studioBanner':
+    'Experimental reference implementation (Beta): cloud image/video and LLM planning endpoints have not been verified against real vendor billing; Node bridges and ffmpeg are not bundled and must be self-provided; variable placeholders in shots are not auto-substituted; the $ budget only sums locally reported cost (not actual vendor bills), and runs, asset records and plans are not included in sync or snapshots.',
   'studio.provider.testing': 'Checking…',
   'studio.provider.invalidEndpoint': 'Fill in a valid service endpoint before testing the token',
   'studio.provider.serviceFailed': 'Service returned failure',

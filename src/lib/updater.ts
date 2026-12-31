@@ -6,7 +6,8 @@
  * - 更新源与公钥配置在 src-tauri/tauri.conf.json 的 plugins.updater；
  *   当前指向 GitHub Releases 的 latest.json，由 .github/workflows/release.yml 生成。
  */
-import { IS_TAURI } from './platform.ts'
+import { IS_TAURI, getDataDirInfo, type DataDirInfo } from './platform.ts'
+import { getLang, translate } from './i18n.ts'
 import type { DownloadEvent, Update } from '@tauri-apps/plugin-updater'
 
 /** 更新安装阶段的进度快照（供设置页展示） */
@@ -83,10 +84,19 @@ async function installUpdate(update: Update, onProgress?: (progress: UpdateProgr
     emit('done')
     return { ok: true }
   } catch (err) {
-    // 安装失败时释放 Rust 侧资源，避免重复检查累积未关闭的 Update
-    void update.close().catch(() => {})
+    // 句柄释放统一由 checkForUpdates 包装的 closeOnce 负责，避免重复 close
     return { ok: false, message: describeError(err) }
   }
+}
+
+/** 上一次 checkForUpdates 返回后仍未关闭的 Update 句柄释放函数；下次检查到新结果或 latest 时先释放它 */
+let lastPendingClose: (() => Promise<void>) | null = null
+
+/** 是否允许应用内自动更新（纯判定，供 updater 与设置页共用，PM-12 / LR-40） */
+export function canUseInAppUpdater(info: DataDirInfo | null | undefined, isTauri: boolean = IS_TAURI): boolean {
+  if (!isTauri) return false
+  if (!info) return true
+  return info.canAutoUpdate !== false
 }
 
 /**
@@ -98,11 +108,43 @@ export async function checkForUpdates(onProgress?: (progress: UpdateProgress) =>
   if (!IS_TAURI) {
     return { status: 'error', message: '自动更新仅支持桌面端应用' }
   }
+  const info = await getDataDirInfo()
+  if (!canUseInAppUpdater(info, true)) {
+    return { status: 'error', message: translate(getLang(), 'settings.update.manualOnlyNotice') }
+  }
   try {
     // 动态 import：仅在用户点击「检查更新」时加载插件代码
     const { check } = await import('@tauri-apps/plugin-updater')
     const update = await check()
+    // 新检查结果（新 Update 或已最新）确定后，先关闭上一次遗留未安装的 Update 句柄（M-094）
+    if (lastPendingClose) {
+      const prevClose = lastPendingClose
+      lastPendingClose = null
+      await prevClose()
+    }
     if (!update) return { status: 'latest' }
+
+    let closed = false
+    let closePromise: Promise<void> | null = null
+    const closeOnce = (): Promise<void> => {
+      if (!closePromise) {
+        closed = true
+        closePromise = Promise.resolve()
+          .then(() => update.close())
+          .then(
+            () => undefined,
+            () => undefined,
+          )
+      }
+      return closePromise
+    }
+    const closeTracked = async () => {
+      await closeOnce()
+      if (lastPendingClose === closeTracked) lastPendingClose = null
+    }
+    lastPendingClose = closeTracked
+
+    let inFlightInstall: Promise<InstallResult> | null = null
     return {
       status: 'update',
       update: {
@@ -110,7 +152,22 @@ export async function checkForUpdates(onProgress?: (progress: UpdateProgress) =>
         currentVersion: update.currentVersion,
         notes: update.body ?? '',
         date: update.date ?? null,
-        install: (onEvent) => installUpdate(update, onEvent ?? onProgress),
+        install: (onEvent): Promise<InstallResult> => {
+          // 并发重复点击 install 复用同一 Promise，绝不并发触发两次 downloadAndInstall（M-094）
+          if (inFlightInstall) return inFlightInstall
+          if (closed) {
+            return Promise.resolve({ ok: false, message: '该更新句柄已释放，请重新检查更新' })
+          }
+          inFlightInstall = installUpdate(update, onEvent ?? onProgress)
+            .then(async (result) => {
+              await closeTracked()
+              return result
+            })
+            .finally(() => {
+              inFlightInstall = null
+            })
+          return inFlightInstall
+        },
       },
     }
   } catch (err) {

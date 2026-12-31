@@ -123,9 +123,9 @@ export function isPrivateOrLocalHost(rawUrl: string): boolean {
   if (host.includes(':')) {
     if (host === '::1' || host === '::' || host.startsWith('::ffff:')) return true
     const first = host.split(':')[0]
-    // fc00::/7 唯一本地地址、fe80::/10 链路本地
-    if (/^f[cd][0-9a-f]{0,2}$/.test(first)) return true
-    if (/^fe[89ab][0-9a-f]?$/.test(first)) return true
+    const seg0 = first ? parseInt(first, 16) : 0
+    // fc00::/7 与 fe80::/10 用首段数值位掩码精确判定（M-096：简写段 fe8 是 0x0fe8 不在 fe80/10）
+    if ((seg0 & 0xfe00) === 0xfc00 || (seg0 & 0xffc0) === 0xfe80) return true
     return false
   }
   const octets = host.split('.').map((p) => Number(p))

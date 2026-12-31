@@ -42,6 +42,8 @@ export interface ParsedQuery {
   groups: string[]
   sources: string[]
   notTerms: string[]
+  /** 引号精确短语（小写归一）：要求连续子串按词序命中，而非仅分词 AND */
+  phrases: string[]
   favOnly: boolean
   archivedOnly: boolean
   hasVar: boolean
@@ -77,9 +79,10 @@ export function parseDateVal(val: string, now: number): number | null {
     const mo = Number(abs[2])
     const d = Number(abs[3])
     if (mo < 1 || mo > 12 || d < 1 || d > 31) return null
-    const dt = new Date(y, mo - 1, d)
-    // JS Date 会把 2026-02-30 滚到 3 月 2 日——回读校验，拒绝溢出日期
-    if (dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null
+    // 先用闰年 2000 构造避免 2/29 在 setFullYear 前因 1900 非闰年溢出；setFullYear(y, m, d) 直接按目标年历（含公元 0–99 年）计算（M-078）
+    const dt = new Date(2000, mo - 1, d)
+    dt.setFullYear(y, mo - 1, d)
+    if (dt.getFullYear() !== y || dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null
     return dt.getTime()
   }
   const rel = /^(\d+)([dwm])$/.exec(val)
@@ -100,6 +103,7 @@ export function parseQuery(raw: string, now = Date.now()): ParsedQuery {
     groups: [],
     sources: [],
     notTerms: [],
+    phrases: [],
     favOnly: false,
     archivedOnly: false,
     hasVar: false,
@@ -110,11 +114,21 @@ export function parseQuery(raw: string, now = Date.now()): ParsedQuery {
   if (!raw || !raw.trim()) return q
 
   const rest: string[] = []
-  const re = /"([^"]*)"|(\S+)/g
+  // 优先匹配 -"排除短语" 与 "精确短语"，再匹配普通非空白 token（避免 -"foo bar" 被空格切碎产生引号碎片 F-23）
+  const re = /-"([^"]*)"|"([^"]*)"|(\S+)/g
   let m: RegExpExecArray | null
   while ((m = re.exec(raw))) {
-    const token = m[1] !== undefined ? m[1] : m[2]
+    if (m[1] !== undefined) {
+      const negPhrase = m[1].trim().toLowerCase()
+      if (negPhrase) q.notTerms.push(negPhrase)
+      continue
+    }
+    const token = m[2] !== undefined ? m[2] : m[3]
     if (!token) continue
+    if (m[2] !== undefined && !token.includes(':') && !token.startsWith('#')) {
+      const phraseNorm = token.trim().toLowerCase()
+      if (phraseNorm) q.phrases.push(phraseNorm)
+    }
 
     const colon = token.indexOf(':')
     if (colon > 0) {

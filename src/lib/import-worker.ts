@@ -1,32 +1,26 @@
 /**
- * 导入文本解析 Worker（P-02）：把 20MB 级 JSON/YAML/CSV/Markdown 解析移出主线程。
- * 只调用 import-parsers.ts 的纯解析实现，结果与字段映射经结构化克隆一次性回传。
+ * 导入文本 / 大备份包 / JSON 导出 Worker 入口（P-02 / DEV-14）。
+ * 纯处理逻辑集中在 worker-tasks.ts，Worker 侧只负责消息收发与错误包装，
+ * 主线程回退与 Worker 内执行共用 `handleWorkerTask` 同一实现。
  */
-import { parsePromptsDetailedCore } from './import-parsers.ts'
-import type { RawPrompt, SourceFormat } from './types.ts'
+import { handleWorkerTask, type WorkerTaskRequest } from './worker-tasks.ts'
 
-interface ParseRequest {
-  id: number
-  text: string
-  format: SourceFormat
-  fallbackName?: string
-}
-interface ParseReply {
+interface WorkerReply {
   id: number
   ok: boolean
-  result?: { prompts: RawPrompt[]; mapping: { target: string; source: string }[] }
+  result?: unknown
   error?: string
 }
 
 const ctx = self as unknown as {
-  onmessage: ((e: MessageEvent<ParseRequest>) => void) | null
-  postMessage: (msg: ParseReply) => void
+  onmessage: ((e: MessageEvent<WorkerTaskRequest>) => void) | null
+  postMessage: (msg: WorkerReply) => void
 }
 
-ctx.onmessage = async (e: MessageEvent<ParseRequest>) => {
-  const { id, text, format, fallbackName } = e.data
+ctx.onmessage = async (e: MessageEvent<WorkerTaskRequest>) => {
+  const { id } = e.data
   try {
-    const result = await parsePromptsDetailedCore(text, format, fallbackName)
+    const result = await handleWorkerTask(e.data)
     ctx.postMessage({ id, ok: true, result })
   } catch (err) {
     ctx.postMessage({ id, ok: false, error: err instanceof Error ? err.message : String(err) })

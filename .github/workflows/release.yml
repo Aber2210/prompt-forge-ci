@@ -1,60 +1,121 @@
-# 正式跨平台发布工作流：打 v* tag（或手动指定 tag）时，按 Windows / macOS（x64 + arm64）/ Linux 矩阵
-# 构建安装包与自动更新产物，并创建/更新 GitHub Release（安装包、portable exe、latest.json、*.sig）。
-#
-# 平台矩阵（max-parallel: 1 串行，避免多平台并发更新同一 Release 的 latest.json 发生竞态）：
-#   - Windows x64  windows-latest  --bundles nsis                → NSIS 安装包、portable exe、windows-x86_64
-#   - macOS x64    macos-15-intel  --target x86_64-apple-darwin  → .app/.dmg/.app.tar.gz(.sig)、darwin-x86_64
-#   - macOS arm64  macos-15        --target aarch64-apple-darwin → .app/.dmg/.app.tar.gz(.sig)、darwin-aarch64
-#   - Linux x64    ubuntu-22.04    --bundles appimage,deb        → .AppImage(.sig)、.deb、linux-x86_64
-# macOS 构建通过 --config 把 icon 列表覆盖为纯 PNG（去掉仅 Windows 用的 icon.ico），与 ci.yml package job 一致。
-#
-# 自动更新链路依赖以下仓库 Secrets（Settings → Secrets and variables → Actions 配置）：
-#   - TAURI_SIGNING_PRIVATE_KEY          ：tauri updater 私钥内容（本地备份见 .audit/tauri-updater.key，切勿提交）
-#   - TAURI_SIGNING_PRIVATE_KEY_PASSWORD ：私钥密码（.audit/tauri-updater.key.password；若生成密钥时未设密码可留空）
-#   - macOS 签名/公证（缺一即在前置门控失败）：
-#       APPLE_CERTIFICATE          ：Developer ID Application 证书 .p12 的 base64（单行）
-#       APPLE_CERTIFICATE_PASSWORD ：.p12 导出密码
-#       APPLE_SIGNING_IDENTITY     ：签名身份名（如 Developer ID Application: Name (TEAMID)）
-#       APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID：Apple ID 公证凭据（当前只接受 Apple ID 方案，未启用 API Key 方案）
-#   以上 secrets 只通过 env 注入步骤，不写入仓库、不在日志回显。
-# 未配置必需 secrets 时，前置门控会列出缺失的 secret 名称并失败——这是预期保护，避免发出未签名/无法验签的更新包。
-#
-# 验证现状（未验证声明）：本工作流仅通过 scripts/check-release.mjs 做静态契约校验；尚未配置真实 Apple 证书/secrets，
-# 也未用真实 tag 实际执行过正式跨平台发布。首次发布前请按 docs/RELEASE.md 配置 secrets 并用 workflow_dispatch 验证。
-# 详细发布流程、产物、latest.json 平台键与密钥轮换说明见 docs/RELEASE.md。
+# 平台过滤说明：GitHub Actions 的 job 级 if 在 matrix 上下文就绪前求值（写 matrix.target 会报
+# Unrecognized named-value: 'matrix' 并 0 job 启动即失败，已在远端 run 52898750697 实测复现）。
+# 因此 job 级 if 只判断 needs.*.result，platforms/matrix.target 过滤写在每个 step 的 if 上。
 name: Release
-
-on:
+'on':
   push:
     tags:
-      - 'v*'
+      - v*
   workflow_dispatch:
     inputs:
       tag:
-        description: '发布 tag（必须为已存在的 v* tag，如 v0.2.0；push tag 触发时无需填写）'
+        description: 发布 tag（必须为已存在的 v* tag 且版本等于 package.json version，如 v0.1.0；push tag 触发时无需填写）
         required: false
         type: string
       platforms:
-        description: '要构建/发布的平台（all / windows / macos / linux；单平台可用于发布验证）'
+        description: 构建/发布平台（windows-linux 默认；macos/all 强制要求 Apple 签名公证 secrets）
         required: false
-        default: 'all'
+        default: windows-linux
         type: choice
         options:
+          - windows-linux
           - all
           - windows
-          - macos
           - linux
-
+          - macos
 permissions:
   contents: write
-
 jobs:
+  quality-gate:
+    name: Quality gate (type/lint/check/test/coverage)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Resolve release tag and verify version
+        id: tag
+        shell: bash
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+          PUSH_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          TAG="${REQUESTED_TAG:-$PUSH_TAG}"
+          if [ -z "$TAG" ]; then
+            echo "::error::workflow_dispatch 必须填写 tag 输入（例如 v0.1.0）"
+            exit 1
+          fi
+          case "$TAG" in
+            v*) ;;
+            *)
+              echo "::error::发布 tag 必须以 v 开头（例如 v0.1.0），请检查输入"
+              exit 1
+              ;;
+          esac
+          VERSION=$(node -p "require('./package.json').version")
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "::error::发布 tag ($TAG) 与 package.json version ($VERSION) 不一致，拒绝构建发布"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG 与 package.json version=$VERSION 一致"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm run check
+      - run: npm run check:audit
+      - run: npm run test:coverage
+      - run: npm run smoke:comfyui
+      - run: npm run build
+  rust-gate:
+    name: Rust gate (fmt/clippy/real ffmpeg test)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Rust format check
+        working-directory: src-tauri
+        run: cargo fmt --check
+      - name: Rust clippy
+        working-directory: src-tauri
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Install ffmpeg (Chocolatey)
+        run: choco install ffmpeg -y --no-progress
+      - name: Rust unit tests
+        working-directory: src-tauri
+        env:
+          PF_REQUIRE_REAL_FFMPEG: '1'
+        run: cargo test --locked
   release-tauri:
     name: Release ${{ matrix.name }}
+    needs:
+      - quality-gate
+      - rust-gate
+    if: ${{ needs.quality-gate.result == 'success' && needs.rust-gate.result == 'success' }}
     strategy:
       fail-fast: false
-      # 保守串行：tauri-action 生成 latest.json 时采用“读取已有内容 → 合并平台条目 → 删除旧资产 → 上传”，
-      # 多平台并发仍可能在读取/删除窗口互相覆盖或触发 404/422 重试；串行可确保四个平台条目稳定合并。
       max-parallel: 1
       matrix:
         include:
@@ -64,21 +125,18 @@ jobs:
             rust_targets: x86_64-pc-windows-msvc
             plain_binary: true
             args: '--bundles nsis'
-          # macOS Intel：显式 macos-15-intel 标签（不用 macos-latest，避免镜像架构随 GitHub 调整）。
           - name: macOS x64
             target: macos
             platform: macos-15-intel
             rust_targets: x86_64-apple-darwin
             plain_binary: false
             args: '--target x86_64-apple-darwin --bundles app,dmg --config {"bundle":{"icon":["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png","icons/icon.png"]}}'
-          # macOS Apple Silicon：macos-15 为 GitHub 托管 arm64 标签；公开仓 arm64 容量较紧时需等待排队（发布维护项）。
           - name: macOS arm64
             target: macos
             platform: macos-15
             rust_targets: aarch64-apple-darwin
             plain_binary: false
             args: '--target aarch64-apple-darwin --bundles app,dmg --config {"bundle":{"icon":["icons/32x32.png","icons/128x128.png","icons/128x128@2x.png","icons/icon.png"]}}'
-          # Linux 固定 ubuntu-22.04（与 Tauri 官方 GitHub 发布示例一致，glibc 2.35 兼容面更广，libfuse2 包名可用）。
           - name: Linux x64
             target: linux
             platform: ubuntu-22.04
@@ -87,64 +145,35 @@ jobs:
             args: '--bundles appimage,deb'
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 90
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: '1'
     steps:
-      - name: Resolve release tag
-        id: tag
-        shell: bash
-        env:
-          REQUESTED_TAG: ${{ inputs.tag }}
-          PUSH_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
-        run: |
-          TAG="${REQUESTED_TAG:-$PUSH_TAG}"
-          if [ -z "$TAG" ]; then
-            echo "::error::workflow_dispatch 必须填写 tag 输入（例如 v0.2.0）"
-            exit 1
-          fi
-          case "$TAG" in
-            v*) ;;
-            *)
-              echo "::error::发布 tag 必须以 v 开头（例如 v0.2.0），请检查输入"
-              exit 1
-              ;;
-          esac
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "发布 tag: $TAG"
-
       - uses: actions/checkout@v4
         with:
-          # 手动触发时切到指定 tag；tag push 触发时 github.ref 即 refs/tags/v*
           ref: ${{ inputs.tag || github.ref }}
-
+        if: ${{ (inputs.platforms || 'windows-linux') == 'all' || (inputs.platforms || 'windows-linux') == matrix.target || ((inputs.platforms || 'windows-linux') == 'windows-linux' && matrix.target != 'macos') }}
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-
+        if: ${{ (inputs.platforms || 'windows-linux') == 'all' || (inputs.platforms || 'windows-linux') == matrix.target || ((inputs.platforms || 'windows-linux') == 'windows-linux' && matrix.target != 'macos') }}
       - run: npm ci
-
+        if: ${{ (inputs.platforms || 'windows-linux') == 'all' || (inputs.platforms || 'windows-linux') == matrix.target || ((inputs.platforms || 'windows-linux') == 'windows-linux' && matrix.target != 'macos') }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          # 各平台显式指定 Rust 目标（x86_64-pc-windows-msvc / x86_64-apple-darwin /
-          # aarch64-apple-darwin / x86_64-unknown-linux-gnu）
           targets: ${{ matrix.rust_targets }}
-
+        if: ${{ (inputs.platforms || 'windows-linux') == 'all' || (inputs.platforms || 'windows-linux') == matrix.target || ((inputs.platforms || 'windows-linux') == 'windows-linux' && matrix.target != 'macos') }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
           key: ${{ matrix.platform }}-${{ matrix.rust_targets }}
-
-      # Linux：沿用 ci.yml package job 的 Tauri 2 依赖，并补充 AppImage 打包/运行所需的 xdg-utils、libfuse2 与 file
+        if: ${{ (inputs.platforms || 'windows-linux') == 'all' || (inputs.platforms || 'windows-linux') == matrix.target || ((inputs.platforms || 'windows-linux') == 'windows-linux' && matrix.target != 'macos') }}
       - name: Install Linux Tauri dependencies
-        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == matrix.target)
+        if: ${{ (runner.os == 'Linux') && ((inputs.platforms || 'windows-linux') == 'all' || (inputs.platforms || 'windows-linux') == matrix.target || ((inputs.platforms || 'windows-linux') == 'windows-linux' && matrix.target != 'macos')) }}
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libsoup-3.0-dev xdg-utils libfuse2 file
-
-      # 前置密钥门控：只判断非空并列出缺失的 secret 名称，绝不打印任何 secret 值（不使用 set -x）
-      # - 所有平台：TAURI_SIGNING_PRIVATE_KEY 必需（否则自动更新包无法被客户端验签）
-      # - macOS：Developer ID 签名 + 公证必需 6 项（Apple ID 方案；API Key 方案当前未启用）
       - name: Verify release signing secrets
-        if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == matrix.target
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -172,40 +201,19 @@ jobs:
             fi
           fi
           if [ "${RUNNER_OS:-}" = "macOS" ]; then
-            if [ -z "${APPLE_CERTIFICATE:-}" ]; then
-              missing="$missing APPLE_CERTIFICATE"
-            fi
-            if [ -z "${APPLE_CERTIFICATE_PASSWORD:-}" ]; then
-              missing="$missing APPLE_CERTIFICATE_PASSWORD"
-            fi
-            if [ -z "${APPLE_SIGNING_IDENTITY:-}" ]; then
-              missing="$missing APPLE_SIGNING_IDENTITY"
-            fi
-            if [ -z "${APPLE_ID:-}" ]; then
-              missing="$missing APPLE_ID"
-            fi
-            if [ -z "${APPLE_PASSWORD:-}" ]; then
-              missing="$missing APPLE_PASSWORD"
-            fi
-            if [ -z "${APPLE_TEAM_ID:-}" ]; then
-              missing="$missing APPLE_TEAM_ID"
-            fi
+            for s in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+              if [ -z "${!s:-}" ]; then missing="$missing $s"; fi
+            done
           fi
           if [ -n "$missing" ]; then
             echo "::error::缺少发布必需 secrets:${missing}（请在 Settings → Secrets and variables → Actions 配置，见 docs/RELEASE.md）"
             exit 1
           fi
-          echo "发布签名 secrets 预检通过：必需项均非空（RUNNER_OS=${RUNNER_OS:-unknown}）"
-          if [ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:-}" ]; then
-            echo "::notice::TAURI_SIGNING_PRIVATE_KEY_PASSWORD 未设置：若 updater 私钥带密码则签名会失败，无密码可忽略"
-          fi
-
-      # Windows Authenticode 签名：从 secrets 解码 PFX 并导入当前用户证书存储，读取指纹写入本次构建的
-      # src-tauri/tauri.conf.json（仅工作区临时改动，不提交），由 Tauri Windows bundler 对 exe/NSIS 安装包调用 signtool
-      # 签名并追加时间戳（SHA-256 + DigiCert 时间戳）；密码与 PFX 内容不打印、临时文件立即删除。
+          echo "发布签名 secrets 预检通过（RUNNER_OS=${RUNNER_OS:-unknown}，必需项非空，不回显值）"
+        if: ${{ (inputs.platforms || 'windows-linux') == 'all' || (inputs.platforms || 'windows-linux') == matrix.target || ((inputs.platforms || 'windows-linux') == 'windows-linux' && matrix.target != 'macos') }}
       - name: Import Windows Authenticode certificate and configure signing
         id: win-sign
-        if: runner.os == 'Windows' && (github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == matrix.target)
+        if: ${{ (runner.os == 'Windows') && ((inputs.platforms || 'windows-linux') == 'all' || (inputs.platforms || 'windows-linux') == matrix.target || ((inputs.platforms || 'windows-linux') == 'windows-linux' && matrix.target != 'macos')) }}
         shell: pwsh
         env:
           WINDOWS_CERTIFICATE_PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
@@ -230,19 +238,11 @@ jobs:
             $json = $cfg | ConvertTo-Json -Depth 100
             [IO.File]::WriteAllText((Join-Path (Get-Location) $cfgPath), $json, (New-Object System.Text.UTF8Encoding($false)))
             "thumbprint=$thumb" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-            Write-Host "已导入 Authenticode 证书：Subject=$($cert.Subject) Thumbprint=$thumb（配置证书指纹与 SHA-256 时间戳）"
+            Write-Host "已导入签名证书 Thumbprint=$thumb（仅输出公开指纹）"
           } finally {
             Remove-Item -Path $tmpPfx -Force -ErrorAction SilentlyContinue
           }
-
-      # 官方 tauri-action：执行 tauri build 并创建/更新 GitHub Release，上传各平台安装包、updater 产物与 latest.json。
-      # Apple secrets 在非 macOS runner 上不会进入 macOS 签名/公证路径（空环境变量无影响）；macOS 上由 Tauri bundler
-      # 自动导入 APPLE_CERTIFICATE 到临时 keychain，完成 codesign、notarytool 公证与 stapling。
-      # latest.json 由各平台按 OS-ARCH 键合并：windows-x86_64 / darwin-x86_64 / darwin-aarch64 / linux-x86_64。
-      # 注：官方 tauri-action 已发布 v1（输入 includeUpdaterJson 更名为 uploadUpdaterJson）；
-      # 此处保留既有 v0 以沿用已验证的 Windows 发布行为与输入名，迁移到 v1 时需同步改输入名。
-      - name: Build and publish Tauri release
-        if: github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == matrix.target
+      - name: Build and upload Tauri release (draft)
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -255,22 +255,143 @@ jobs:
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
-          tagName: ${{ steps.tag.outputs.tag }}
-          releaseName: 'PromptForge ${{ steps.tag.outputs.tag }}'
-          releaseDraft: false
+          tagName: ${{ needs.quality-gate.outputs.tag }}
+          releaseName: PromptForge ${{ needs.quality-gate.outputs.tag }}
+          releaseDraft: true
           prerelease: false
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
-          uploadPlainBinary: ${{ matrix.plain_binary }}
+          uploadPlainBinary: false
           args: ${{ matrix.args }}
+        if: ${{ (inputs.platforms || 'windows-linux') == 'all' || (inputs.platforms || 'windows-linux') == matrix.target || ((inputs.platforms || 'windows-linux') == 'windows-linux' && matrix.target != 'macos') }}
+      - name: Sign and upload signed portable Windows exe
+        if: ${{ matrix.plain_binary == true && ((inputs.platforms || 'windows-linux') == 'all' || (inputs.platforms || 'windows-linux') == matrix.target || ((inputs.platforms || 'windows-linux') == 'windows-linux' && matrix.target != 'macos')) }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.quality-gate.outputs.tag }}
+          REPO: ${{ github.repository }}
+          WIN_CERT_THUMBPRINT: ${{ steps.win-sign.outputs.thumbprint }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $thumb = $env:WIN_CERT_THUMBPRINT
+          if (-not $thumb) { throw 'win-sign 未输出证书 Thumbprint' }
+          $exe = 'src-tauri/target/release/prompt-forge.exe'
+          if (-not (Test-Path $exe)) { throw "portable 源 exe 不存在: $exe" }
+
+          # 定位最高版本 Windows SDK x64 signtool.exe（证书已在 win-sign 步骤导入 CurrentUser\My，无需命令行传 PFX 密码）
+          $signtool = $null
+          foreach ($root in @('C:\Program Files (x86)\Windows Kits\10\bin', 'C:\Program Files\Windows Kits\10\bin')) {
+            if (-not (Test-Path $root)) { continue }
+            $cand = Get-ChildItem -Path $root -Directory |
+              Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' -and (Test-Path (Join-Path $_.FullName 'x64\signtool.exe')) } |
+              Sort-Object { [version]$_.Name } -Descending |
+              Select-Object -First 1
+            if ($cand) { $signtool = Join-Path $cand.FullName 'x64\signtool.exe'; break }
+          }
+          if (-not $signtool) { throw '未找到 Windows SDK x64 signtool.exe' }
+
+          for ($i = 1; $i -le 3; $i++) {
+            & $signtool sign /sha1 $thumb /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 $exe
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($i -eq 3) { throw "便携 exe signtool 签名失败（exit=$LASTEXITCODE）" }
+            Start-Sleep -Seconds 5
+          }
+          $sig = Get-AuthenticodeSignature -FilePath $exe
+          if (-not $sig.SignerCertificate -or $sig.SignerCertificate.Thumbprint -ne $thumb) { throw '便携 exe 签名指纹与证书不一致' }
+          if ($sig.Status -eq 'NotSigned' -or $sig.Status -eq 'HashMismatch') { throw "便携 exe 签名校验失败：$($sig.Status)" }
+
+          # 上传到草稿 Release（仍在 publish-release 原子公开之前），资产名与历史 portable 命名保持一致
+          $assetName = 'prompt-forge_windows_x64.exe'
+          $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ("pf-portable-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $tmpDir -Force | Out-Null
+          try {
+            $staged = Join-Path $tmpDir $assetName
+            Copy-Item $exe $staged -Force
+            gh release upload $env:TAG $staged --clobber --repo $env:REPO
+            if ($LASTEXITCODE -ne 0) { throw "上传已签名便携 exe 失败（exit=$LASTEXITCODE）" }
+            Write-Host "已上传已签名便携 exe：$assetName（Thumbprint=$thumb，签名状态 $($sig.Status)）"
+          } finally {
+            Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Cleanup Windows Authenticode certificate
-        if: always() && runner.os == 'Windows' && (github.event_name != 'workflow_dispatch' || inputs.platforms == 'all' || inputs.platforms == matrix.target)
+        if: ${{ always() && runner.os == 'Windows' && ((inputs.platforms || 'windows-linux') == 'all' || (inputs.platforms || 'windows-linux') == matrix.target || ((inputs.platforms || 'windows-linux') == 'windows-linux' && matrix.target != 'macos')) }}
         shell: pwsh
         env:
           WIN_CERT_THUMBPRINT: ${{ steps.win-sign.outputs.thumbprint }}
         run: |
           if ($env:WIN_CERT_THUMBPRINT) {
             Remove-Item -Path (Join-Path 'Cert:\CurrentUser\My' $env:WIN_CERT_THUMBPRINT) -Force -ErrorAction SilentlyContinue
-            Write-Host "已移除临时导入的 Authenticode 证书（Thumbprint=$($env:WIN_CERT_THUMBPRINT)）"
+            Write-Host "已移除临时导入的签名证书（Thumbprint=$($env:WIN_CERT_THUMBPRINT)）"
           }
+  publish-release:
+    name: Publish verified release atomically
+    needs:
+      - quality-gate
+      - rust-gate
+      - release-tauri
+    if: ${{ needs.quality-gate.result == 'success' && needs.rust-gate.result == 'success' && needs.release-tauri.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Verify latest.json completeness and publish atomically
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.quality-gate.outputs.tag }}
+          RELEASE_PLATFORMS: ${{ inputs.platforms || 'windows-linux' }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          WORK=$(mktemp -d)
+          gh release download "$TAG" -p latest.json -D "$WORK" --clobber --repo "$REPO"
+          gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' > "$WORK/asset-names.txt"
+          cat > "$WORK/verify.cjs" <<'EOF'
+          const fs = require('fs')
+          const j = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'))
+          const tag = process.env.TAG
+          const repo = process.env.REPO
+          const sel = process.env.RELEASE_PLATFORMS || 'windows-linux'
+          if (j.version !== tag.replace(/^v/, '')) throw new Error('latest.json version ' + j.version + ' != tag ' + tag)
+          const required = []
+          if (sel === 'all' || sel === 'windows' || sel === 'windows-linux') required.push('windows-x86_64')
+          if (sel === 'all' || sel === 'linux' || sel === 'windows-linux') required.push('linux-x86_64')
+          if (sel === 'all' || sel === 'macos') required.push('darwin-x86_64', 'darwin-aarch64')
+          const plats = j.platforms || {}
+          for (const k of required) {
+            const e = plats[k]
+            if (!e || typeof e.url !== 'string' || !e.url || typeof e.signature !== 'string' || !e.signature) {
+              throw new Error('latest.json missing url/signature for ' + k)
+            }
+            if (!e.url.includes('/' + repo + '/releases/download/' + tag + '/')) {
+              throw new Error('latest.json url not pointing to current repo/tag for ' + k + ': ' + e.url)
+            }
+          }
+          const names = fs.readFileSync(process.argv[3], 'utf8').split(/\r?\n/)
+          if (sel === 'all' || sel === 'windows' || sel === 'windows-linux') {
+            if (!names.includes('prompt-forge_windows_x64.exe')) throw new Error('missing signed portable exe prompt-forge_windows_x64.exe')
+          }
+          console.log('latest.json verified keys before publish:', required.join(','))
+          EOF
+          node "$WORK/verify.cjs" "$WORK/latest.json" "$WORK/asset-names.txt"
+          gh release edit "$TAG" --draft=false --latest --repo "$REPO"
+          gh release view "$TAG" --repo "$REPO" --json tagName,isDraft,isPrerelease,url
+      - name: Verify anonymous latest.json download after publish
+        shell: bash
+        env:
+          TAG: ${{ needs.quality-gate.outputs.tag }}
+          RELEASE_PLATFORMS: ${{ inputs.platforms || 'windows-linux' }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          WORK=$(mktemp -d)
+          URL="https://github.com/$REPO/releases/latest/download/latest.json"
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors "$URL" -o "$WORK/anon-latest.json"
+          node -e '
+            const fs = require("fs");
+            const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const tag = process.env.TAG.replace(/^v/, "");
+            if (j.version !== tag) throw new Error("anonymous latest version mismatch: " + j.version);
+            console.log("anonymous latest.json version verified:", j.version);
+          ' "$WORK/anon-latest.json"

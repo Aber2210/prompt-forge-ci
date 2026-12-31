@@ -20,6 +20,8 @@
  * 注意：口令只存在于调用方内存中，本模块不读写任何存储、不打印日志。
  */
 
+import { bytesToBase64, base64ToBytes as decodeBase64Raw } from './base64.ts'
+
 const FORMAT = 'prompt-forge-encrypted'
 const VERSION = 1
 const KDF = 'PBKDF2-SHA256'
@@ -34,32 +36,16 @@ const WRONG_PASSPHRASE_ERROR = '口令错误或备份包已损坏'
 
 const textEncoder = new TextEncoder()
 
-/** Uint8Array → base64（分块拼接，避免大备份包一次性 String.fromCharCode 爆栈） */
-function bytesToBase64(bytes: Uint8Array): string {
-  let bin = ''
-  const CHUNK = 0x8000
-  for (let i = 0; i < bytes.length; i += CHUNK) {
-    bin += String.fromCharCode(...bytes.subarray(i, i + CHUNK))
-  }
-  return btoa(bin)
-}
-
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
 
 /** 严格 base64 → Uint8Array<ArrayBuffer>；非法输入返回 null（供封套校验用） */
 function base64ToBytes(text: string): Uint8Array<ArrayBuffer> | null {
   if (typeof text !== 'string' || !text.length || text.length % 4 !== 0 || !BASE64_RE.test(text)) return null
-  let bin: string
   try {
-    bin = atob(text)
+    return decodeBase64Raw(text)
   } catch {
     return null
   }
-  // 显式用 ArrayBuffer 承载：TS 5.7 起 Uint8Array 默认是 ArrayBufferLike，不能直接当 BufferSource 传给 WebCrypto
-  const buf = new ArrayBuffer(bin.length)
-  const out = new Uint8Array(buf)
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
-  return out
 }
 
 interface EnvelopeBytes {

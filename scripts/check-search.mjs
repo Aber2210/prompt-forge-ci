@@ -111,7 +111,16 @@ check('is:fav', pq('is:fav').favOnly === true)
 check('is:archived', pq('is:archived').archivedOnly === true)
 check('is:var', pq('is:var').hasVar === true)
 check('-排除词', pq('-删除').notTerms[0] === '删除')
-check('"精确短语" 进正文', pq('"两个词"').text === '两个词')
+check(
+  '"精确短语" 进入 phrases 约束数组',
+  JSON.stringify(pq('"两个词"').phrases) === '["两个词"]',
+  JSON.stringify(pq('"两个词"')),
+)
+check(
+  '-"排除短语" 解析为完整 notTerms 且不产生引号碎片',
+  JSON.stringify(pq('-"两个 词"').notTerms) === '["两个 词"]' && pq('-"两个 词"').terms.length === 0,
+  JSON.stringify(pq('-"两个 词"')),
+)
 
 /* ---------------- filterPrompts：三个曾失效的语法 ---------------- */
 
@@ -133,6 +142,38 @@ eq('type: 中文别名过滤', 'type:代码', ['p5', 'p6'])
 eq('-排除词按标题/正文生效', '-提示词', ['p4', 'p5', 'p6'])
 eq('-排除词不误伤同组不同名', '-绘画', ['p4', 'p5', 'p6'])
 eq('正文全文搜索', '绘画', ['p1'])
+
+/* ---------------- 精确短语与排除短语端到端（M-018：验证连续词序匹配而非剥引号分词 AND） ---------------- */
+{
+  const phraseDocs = [
+    mk('ph_exact', '甲', { content: '两个词 紧挨着出现' }),
+    mk('ph_rev', '乙', { content: '词 两个 逆序排列' }),
+    mk('ph_gap', '丙', { content: '两个 隔着字 词' }),
+  ]
+  try {
+    engine.upsertMany(phraseDocs)
+    await settle()
+    const phraseIds = (q) =>
+      filterPrompts(phraseDocs, { ...base, query: q })
+        .map((p) => p.id)
+        .sort()
+    check(
+      '"两个词" 精确短语只命中连续相邻词序，拒绝逆序/隔词',
+      JSON.stringify(phraseIds('"两个词"')) === '["ph_exact"]',
+      JSON.stringify(phraseIds('"两个词"')),
+    )
+    check(
+      '-"两个词" 排除完整短语，保留仅含分开词的文档',
+      JSON.stringify(phraseIds('-"两个词"')) === '["ph_gap","ph_rev"]',
+      JSON.stringify(phraseIds('-"两个词"')),
+    )
+  } finally {
+    // 清理临时索引进项，避免影响后续全局 engine 条目数断言
+    engine.removeMany(phraseDocs.map((p) => p.id))
+    await settle()
+  }
+}
+
 eq('组合：正文 + group:', '绘画 group:绘画', ['p1'])
 eq('组合：正文 + src:', '人像 src:本地', ['p4'])
 eq('归档视图下不看 active', '', ['p2'], { status: 'archived' })
@@ -159,7 +200,7 @@ check('置顶项排最前', pinned[0]?.id === 'p7', `首位=${pinned[0]?.id}`)
 /* MiniSearch 没有 update：改一条要先 remove 旧 doc 再 add 新 doc，
    所以引擎内部存了一份「已入索引的 doc 快照」。下面是这套增量的正确性护栏。 */
 
-const settle = async () => {
+async function settle() {
   for (let i = 0; i < 200; i++) {
     await new Promise((r) => setTimeout(r, 0))
     if (engine.pending === 0) return

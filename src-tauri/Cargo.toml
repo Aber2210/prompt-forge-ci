@@ -27,6 +27,8 @@ reqwest = { version = "0.12", default-features = false, features = [
 ] }
 url = "2"
 base64 = "0.22"
+# 用于目标 DNS 校验阶段的取消与链截止超时（DEV-10；版本由 tauri/reqwest 统一锁定在 Cargo.lock）
+tokio = { version = "1", features = ["time"] }
 # 同步口令签名（B1）：PBKDF2-HMAC-SHA256 与 HMAC-SHA256。
 # sha2 已是 rustls 的传递依赖并锁定在 Cargo.lock（0.10.9），显式声明后离线可构建；
 # HMAC/PBKDF2 组合逻辑在 secret_vault.rs 内手写，不额外引入 hmac/pbkdf2 crate。

@@ -84,8 +84,15 @@ export function safeOutputName(name: string): string {
   return /\.mp4$/i.test(base) ? base : `${base}.mp4`
 }
 
-export function toConcatFile(plan: AssemblyPlan): string {
-  return `${plan.clips.map((c) => `file '${escapeSingle(c.path)}'`).join('\n')}\n`
+/**
+ * 生成 ffmpeg concat 列表。
+ * ffmpeg concat demuxer 按「列表文件所在目录」解析其中的相对路径：
+ * - 默认 relativePrefix='' 保持包根基准（供 `check-assembly` 等直接调用）；
+ * - 打包到 `assembly/concat.txt` 时调用方传 `{ relativePrefix: '../' }`，条目 `../assets/...` 从 `assembly/` 回到包根 `assets/`。
+ */
+export function toConcatFile(plan: AssemblyPlan, opts?: { relativePrefix?: string }): string {
+  const prefix = opts?.relativePrefix ?? ''
+  return `${plan.clips.map((c) => `file '${escapeSingle(prefix + c.path)}'`).join('\n')}\n`
 }
 
 export function toShellScript(outputName: string): string {

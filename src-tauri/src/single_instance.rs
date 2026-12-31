@@ -118,9 +118,25 @@ mod unix {
 #[cfg(unix)]
 pub(crate) use unix::try_lock_path;
 
-/// Unix 单实例锁文件名（位于系统临时目录，进程退出自动释放文件锁）。
 #[cfg(unix)]
-const APP_LOCK_FILE: &str = "promptforge-single-instance.lock";
+extern "C" {
+    fn getuid() -> u32;
+}
+
+/// 当前进程真实 uid（FFI 零新 crate，用于把共享临时目录中的锁文件按 OS 用户隔离）
+#[cfg(unix)]
+pub(crate) fn current_uid() -> u32 {
+    // SAFETY: getuid() 是 POSIX 标准无参无副作用系统调用。
+    unsafe { getuid() }
+}
+
+/// Unix 单实例锁文件名（位于系统临时目录，含 uid 按用户隔离；进程退出自动释放 flock）。
+/// PM-13：原先固定名 promptforge-single-instance.lock 放在共享 /tmp，用户 A 的锁文件属主可能阻止
+/// 同机用户 B 打开（flock 失败按已有实例 fail-closed 退出），加 uid 后各用户锁互不干扰。
+#[cfg(unix)]
+pub(crate) fn user_lock_file_name(uid: u32) -> String {
+    format!("promptforge-single-instance-{}.lock", uid)
+}
 
 /// Unix 进程内单实例句柄缓存：OnceLock 持有 `File` 以维持 flock 直到进程退出。
 #[cfg(unix)]
@@ -131,7 +147,9 @@ static APP_INSTANCE: std::sync::OnceLock<Option<std::fs::File>> = std::sync::Onc
 #[cfg(unix)]
 pub(crate) fn acquire_app_instance() -> bool {
     APP_INSTANCE
-        .get_or_init(|| try_lock_path(&std::env::temp_dir().join(APP_LOCK_FILE)))
+        .get_or_init(|| {
+            try_lock_path(&std::env::temp_dir().join(user_lock_file_name(current_uid())))
+        })
         .is_some()
 }
 
@@ -139,4 +157,20 @@ pub(crate) fn acquire_app_instance() -> bool {
 #[cfg(all(not(windows), not(unix)))]
 pub(crate) fn acquire_app_instance() -> bool {
     true
+}
+
+#[cfg(test)]
+mod n99_lock_tests {
+    #[test]
+    #[cfg(unix)]
+    fn n99_unix_lock_filename_is_isolated_by_uid() {
+        let a = super::user_lock_file_name(1000);
+        let b = super::user_lock_file_name(1001);
+        assert!(a.contains("1000") && b.contains("1001") && a != b);
+        let uid = super::current_uid();
+        assert_eq!(
+            super::user_lock_file_name(uid),
+            format!("promptforge-single-instance-{uid}.lock")
+        );
+    }
 }

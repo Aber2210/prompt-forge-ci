@@ -1,3 +1,19 @@
+import {
+  IDEMPOTENCY_CONFLICT_BODY,
+  createSharedTaskGroup,
+  corsHeaders as sharedCorsHeaders,
+  originAllowed as sharedOriginAllowed,
+  pruneBridgeAssetDirSync,
+  readBridgeStateSync,
+  readJsonBody,
+  resolveBridgeStateFile,
+  sendJsonBody,
+  sha256Hex,
+  stableJson,
+  tokenEqual as sharedTokenEqual,
+  writeBridgeAssetSync,
+  writeBridgeStateSync,
+} from '../shared.mjs'
 /**
  * PromptForge ⇄ OpenAI 兼容云端视频异步代理桥接（C2 Phase 3 参考实现）。
  *
@@ -13,7 +29,7 @@
  *   - 取消：POST /promptforge/jobs/:jobId/cancel（Bearer + Origin）→ 尽力 `DELETE {base}/videos/{id}`；
  *     上游 2xx/404 视为成功并标记 job canceled（释放 pending 名额、不保留视频字节）；
  *     上游 5xx/超时/网络失败返回 502/504 且 job 仍为 pending 可重试。
- *   - 资产：GET /promptforge/assets/:jobId 返回内存中的视频字节（不落盘、不暴露内部路径）。
+ *   - 资产：GET /promptforge/assets/:jobId 返回内存中的视频字节（为重启恢复在本地状态目录缓存资产文件，HTTP 不暴露磁盘路径）。
  *
  * 安全模型与 cloud-images / ComfyUI 桥接同口径：
  *   - 默认只监听 127.0.0.1；所有端点（含 /health、jobs、assets）要求 Bearer 口令（PF_TOKEN，
@@ -26,6 +42,7 @@
 import http from 'node:http'
 import crypto from 'node:crypto'
 import path from 'node:path'
+import fsSync from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import {
   CAPABILITIES,
@@ -145,36 +162,7 @@ function formatBytes(n) {
 
 /** 读取并解析 JSON 请求体；超过 limit 立即拒绝（不再累积），由上层返回 413 */
 function readJson(req, limit) {
-  return new Promise((resolve, reject) => {
-    let size = 0
-    let settled = false
-    const chunks = []
-    const fail = (err) => {
-      if (settled) return
-      settled = true
-      chunks.length = 0
-      reject(err)
-    }
-    req.on('data', (c) => {
-      if (settled) return
-      size += c.length
-      if (size > limit) {
-        fail(Object.assign(new Error(`请求体超过 ${BODY_LIMIT_LABEL} 上限`), { code: 'too_large' }))
-        return
-      }
-      chunks.push(c)
-    })
-    req.on('end', () => {
-      if (settled) return
-      settled = true
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
-      } catch {
-        reject(Object.assign(new Error('请求体不是合法 JSON'), { code: 'bad_json' }))
-      }
-    })
-    req.on('error', (e) => fail(e))
-  })
+  return readJsonBody(req, limit, BODY_LIMIT_LABEL)
 }
 
 /** 流式读取文本并限制字节数；超限抛 code=too_large */
@@ -219,63 +207,28 @@ export function createCloudVideoServer(overrides = {}) {
   // 默认必须有口令：空 token 等于把本机代理暴露给任意网页。未配置时生成一次性口令并打印。
   if (!config.token) config.token = crypto.randomBytes(24).toString('base64url')
 
-  /** jobId → job（仅内存，不持久化，TTL 惰性清理） */
+  /** jobId → job（内存索引 + 状态文件持久化恢复，TTL 惰性清理） */
   const jobs = new Map()
   /** 幂等键 → jobId（保证相同 key 重试复用已有 job，不重复提交上游） */
   const idempotency = new Map()
-  /** 同幂等键正在进行的提交：key → Promise<{ status, body, headers? }> */
-  const inflight = new Map()
+  /** 同幂等键提交任务组：订阅者引用计数共享 signal（M-013），不再绑死首客户端 signal */
+  const sharedGenGroup = createSharedTaskGroup()
+  /** 同一 job 的内容下载单飞：jobId -> { ac, promise }（M-011） */
+  const downloads = new Map()
   /** 正在进行的请求控制器：close() 时统一 abort，避免关闭后仍打上游 */
   const controllers = new Set()
   let storedBytes = 0
   let activeSubmits = 0
+  let stateFile = null
+  let closed = false
 
   // 轮询节流：同一 job 两次上游状态查询的最小间隔（不超过 pollMs 的一半）
   const pollThrottleMs = Math.min(MIN_UPSTREAM_POLL_INTERVAL_CAP_MS, Math.floor(config.pollMs / 2))
 
-  const tokenEqual = (got) => {
-    const a = crypto
-      .createHash('sha256')
-      .update(String(got || ''))
-      .digest()
-    const b = crypto.createHash('sha256').update(`Bearer ${config.token}`).digest()
-    return crypto.timingSafeEqual(a, b)
-  }
-
-  /** 只允许本机/Tauri 源；无 Origin（curl、Node、同源导航）视为非浏览器调用（仍需口令） */
-  const originAllowed = (origin) => {
-    if (!origin) return true
-    try {
-      const u = new URL(origin)
-      if (u.protocol === 'tauri:') return true
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
-      return (
-        u.hostname === 'localhost' ||
-        u.hostname === '127.0.0.1' ||
-        u.hostname === '[::1]' ||
-        u.hostname === '::1' ||
-        u.hostname === 'tauri.localhost'
-      )
-    } catch {
-      return false
-    }
-  }
-
-  const corsHeaders = (origin) =>
-    origin && originAllowed(origin) ? { 'access-control-allow-origin': origin, vary: 'Origin' } : {}
-
-  const json = (res, status, body, extra = {}) => {
-    if (res.writableEnded || res.destroyed) return
-    const text = JSON.stringify(body)
-    res.writeHead(status, {
-      'content-type': 'application/json; charset=utf-8',
-      'content-length': Buffer.byteLength(text),
-      'cache-control': 'no-store',
-      ...corsHeaders(res.pfOrigin),
-      ...extra,
-    })
-    res.end(text)
-  }
+  const tokenEqual = (got) => sharedTokenEqual(got, config.token)
+  const originAllowed = (origin) => sharedOriginAllowed(origin)
+  const corsHeaders = (origin) => sharedCorsHeaders(origin)
+  const json = sendJsonBody
 
   const server = http.createServer()
   const bridgeOrigin = () => {
@@ -287,19 +240,141 @@ export function createCloudVideoServer(overrides = {}) {
     return `http://${host}:${port}`
   }
 
+  function assetDirForState() {
+    return stateFile ? `${stateFile}.assets` : null
+  }
+
+  function persistState() {
+    if (!stateFile || closed) return
+    try {
+      const now = Date.now()
+      const rows = []
+      const keepBins = new Set()
+      const assetsDir = assetDirForState()
+      const sorted = [...jobs.values()]
+        .filter((j) => j.status === 'pending' || now - j.updatedAt <= config.jobTtlMs)
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, 500)
+      // 落盘视频资产预算：不超过配置内存预算与 256MB 上限，单文件 ≤64MB
+      let assetBudget = Math.min(config.maxStoredBytes, 256 * 1024 * 1024)
+      for (const j of sorted) {
+        let assetSaved = false
+        if (
+          j.status === 'done' &&
+          j.asset &&
+          assetsDir &&
+          j.asset.bytes.length <= 64 * 1024 * 1024 &&
+          j.asset.bytes.length <= assetBudget
+        ) {
+          const binName = `${j.id}.bin`
+          if (writeBridgeAssetSync(assetsDir, binName, j.asset.bytes)) {
+            keepBins.add(binName)
+            assetBudget -= j.asset.bytes.length
+            assetSaved = true
+          }
+        }
+        rows.push({
+          id: j.id,
+          idempotencyKey: j.idempotencyKey,
+          fp: j.fp || '',
+          requestId: j.requestId || '',
+          status: j.status,
+          upstreamId: j.upstreamId || '',
+          progress: j.progress,
+          cost: j.cost,
+          error: j.error || '',
+          errorStatus: j.errorStatus || 0,
+          createdAt: j.createdAt,
+          updatedAt: j.updatedAt,
+          mime: j.asset?.mime || '',
+          assetSaved,
+        })
+      }
+      if (assetsDir) pruneBridgeAssetDirSync(assetsDir, keepBins)
+      writeBridgeStateSync(stateFile, { version: 1, kind: 'cloud-video', savedAt: now, jobs: rows })
+    } catch {
+      /* 持久化失败不阻断业务 */
+    }
+  }
+
+  function loadStateAfterListen(actualPort) {
+    stateFile = resolveBridgeStateFile('cloud-video', actualPort, config)
+    if (!stateFile) return
+    try {
+      const saved = readBridgeStateSync(stateFile)
+      const assetsDir = assetDirForState()
+      const now = Date.now()
+      if (saved && saved.kind === 'cloud-video' && Array.isArray(saved.jobs)) {
+        for (const row of saved.jobs) {
+          if (!row || typeof row !== 'object' || typeof row.id !== 'string' || jobs.has(row.id)) continue
+          const status = typeof row.status === 'string' ? row.status : ''
+          if (!['pending', 'done', 'error', 'canceled'].includes(status)) continue
+          const updatedAt = Number(row.updatedAt) || now
+          if (status !== 'pending' && now - updatedAt > config.jobTtlMs) continue
+          const upstreamId = typeof row.upstreamId === 'string' ? row.upstreamId : ''
+          if (status === 'pending' && !upstreamId) continue // 没有上游任务 id 的不能盲恢复为轮询中
+          const job = {
+            id: row.id,
+            idempotencyKey: String(row.idempotencyKey || ''),
+            fp: String(row.fp || ''),
+            requestId: String(row.requestId || ''),
+            status,
+            upstreamId,
+            progress: typeof row.progress === 'number' ? row.progress : undefined,
+            cost: typeof row.cost === 'number' ? row.cost : undefined,
+            asset: null,
+            error: String(row.error || ''),
+            errorStatus: Number(row.errorStatus) || 0,
+            createdAt: Number(row.createdAt) || updatedAt,
+            updatedAt,
+            lastPolledAt: 0, // 恢复后第一次客户端轮询立即可查上游，不继承旧节流戳
+            cancelRequested: false,
+          }
+          if (status === 'done') {
+            try {
+              const assetFile = assetsDir ? path.join(assetsDir, `${row.id}.bin`) : ''
+              const size =
+                row.assetSaved && assetFile && fsSync.existsSync(assetFile) ? fsSync.statSync(assetFile).size : -1
+              if (size >= 0 && storedBytes + size <= config.maxStoredBytes) {
+                const bytes = fsSync.readFileSync(assetFile)
+                job.asset = { bytes, mime: String(row.mime || 'video/mp4') }
+                storedBytes += bytes.length
+              } else {
+                // 资产未落盘（过大预算外）：回到 pending 用 upstreamId 懒轮询重下内容，绝不重新 POST 提交
+                job.status = 'pending'
+              }
+            } catch {
+              job.status = 'pending'
+            }
+          }
+          jobs.set(job.id, job)
+          if (job.idempotencyKey) idempotency.set(job.idempotencyKey, job.id)
+        }
+      }
+      persistState()
+    } catch {
+      /* 坏状态文件不影响启动 */
+    }
+  }
+
   function removeJob(job) {
     if (!job || !jobs.has(job.id)) return
+    job.cancelRequested = true
+    const dl = downloads.get(job.id)
+    if (dl) dl.ac.abort()
     jobs.delete(job.id)
     if (job.asset) {
       storedBytes = Math.max(0, storedBytes - job.asset.bytes.length)
       job.asset = null
     }
     if (idempotency.get(job.idempotencyKey) === job.id) idempotency.delete(job.idempotencyKey)
+    persistState()
   }
 
   function cleanupExpired(now = Date.now()) {
     for (const job of [...jobs.values()]) {
-      if (now - job.updatedAt > config.jobTtlMs) removeJob(job)
+      // M-010：只清理非 pending 终态过期任务；pending 在跑上游计费任务绝不因 TTL 移除而失控或漏计并发
+      if (job.status !== 'pending' && now - job.updatedAt > config.jobTtlMs) removeJob(job)
     }
   }
 
@@ -342,10 +417,12 @@ export function createCloudVideoServer(overrides = {}) {
   }
 
   function markJobError(job, error, httpStatus = 502) {
+    if (!jobs.has(job.id) || job.status === 'canceled' || job.cancelRequested) return
     job.status = 'error'
     job.error = String(error || '上游视频生成失败').slice(0, 400)
     job.errorStatus = httpStatus
     job.updatedAt = Date.now()
+    persistState()
   }
 
   function createJob(key, request, fields = {}) {
@@ -359,6 +436,7 @@ export function createCloudVideoServer(overrides = {}) {
       idempotencyKey: key,
       requestId: typeof request?.requestId === 'string' ? request.requestId.slice(0, 200) : '',
       status: 'pending',
+      fp: '',
       upstreamId: '',
       progress: undefined,
       cost: undefined,
@@ -372,6 +450,7 @@ export function createCloudVideoServer(overrides = {}) {
     }
     jobs.set(job.id, job)
     idempotency.set(key, job.id)
+    persistState() // 同步落盘 upstreamId + 幂等键，返回响应前已可在重启后恢复
     return job
   }
 
@@ -392,9 +471,30 @@ export function createCloudVideoServer(overrides = {}) {
    *   - { kind: 'transient', status, error }：暂时性失败（超时/网络/上游 4xx/5xx），job 保持 pending 可重试；
    *   - { kind: 'aborted' }：客户端已断开，不修改 job。
    */
-  async function downloadContent(job, clientSignal) {
-    const { timeoutSignal, signal } = requestSignal(clientSignal)
-    const aborted = () => ({ kind: 'aborted' })
+  async function downloadContent(job, _clientSignal) {
+    // 单飞去重（M-011）：同一 job 同时只允许一次上游内容下载；下载只由任务级 dlAc 控制，
+    // 不因某一个轮询客户端断开而中止（其他轮询方共享该结果），但取消/移除任务会立即中止。
+    if (job.status === 'canceled' || job.cancelRequested || !jobs.has(job.id)) return { kind: 'canceled' }
+    let entry = downloads.get(job.id)
+    if (!entry) {
+      const ac = new AbortController()
+      const e = { ac, promise: null }
+      e.promise = doDownloadContent(job, ac.signal)
+        .catch((err) => ({ kind: 'transient', status: 502, error: `下载上游视频失败：${errText(err)}` }))
+        .finally(() => {
+          if (downloads.get(job.id) === e) downloads.delete(job.id)
+        })
+      downloads.set(job.id, e)
+      entry = e
+    }
+    const r = await entry.promise
+    if (job.status === 'canceled' || job.cancelRequested || !jobs.has(job.id)) return { kind: 'canceled' }
+    return r
+  }
+
+  async function doDownloadContent(job, dlSignal) {
+    const { timeoutSignal, signal } = requestSignal(dlSignal)
+    const canceledNow = () => job.cancelRequested || job.status === 'canceled' || !jobs.has(job.id)
     const timedOut = () => ({ kind: 'transient', status: 504, error: timeoutMessage('下载上游视频') })
     const trans = (status, error) => ({ kind: 'transient', status, error })
 
@@ -407,14 +507,21 @@ export function createCloudVideoServer(overrides = {}) {
         signal,
       })
     } catch (e) {
-      if (clientSignal?.aborted) return aborted()
+      if (canceledNow()) return { kind: 'canceled' }
       if (timeoutSignal.aborted) return timedOut()
       return trans(502, `下载上游视频失败：${errText(e)}`)
     }
 
     if (!res.ok) {
       const text = await safeReadErrorText(res, MAX_UPSTREAM_ERROR_BYTES)
-      if (clientSignal?.aborted) return aborted()
+      if (canceledNow()) {
+        try {
+          await res.body?.cancel?.()
+        } catch {
+          /* ignore */
+        }
+        return { kind: 'canceled' }
+      }
       if (timeoutSignal.aborted) return timedOut()
       return trans(
         bridgeHttpStatusForUpstream(res.status),
@@ -437,11 +544,11 @@ export function createCloudVideoServer(overrides = {}) {
     try {
       bytes = await readBytesLimited(res, config.maxVideoBytes)
     } catch (e) {
-      if (clientSignal?.aborted) return aborted()
+      if (canceledNow()) return { kind: 'canceled' }
       if (timeoutSignal.aborted) return timedOut()
       return trans(502, `下载上游视频失败：${errText(e)}`)
     }
-    if (clientSignal?.aborted) return aborted()
+    if (canceledNow()) return { kind: 'canceled' }
     if (timeoutSignal.aborted) return timedOut()
     if (bytes === null) {
       markJobError(job, `上游视频超过 ${formatBytes(config.maxVideoBytes)} 上限`, 502)
@@ -456,6 +563,8 @@ export function createCloudVideoServer(overrides = {}) {
     while (storedBytes + bytes.length > config.maxStoredBytes) {
       if (!evictOldestDone()) break
     }
+    // 状态回写前复检：evict 同步循环中不可让位，此处校验与下方 asset/storedBytes 写入同步原子完成（M-011/M-012）
+    if (job.status !== 'pending' || job.cancelRequested || !jobs.has(job.id)) return { kind: 'canceled' }
     if (storedBytes + bytes.length > config.maxStoredBytes) {
       markJobError(
         job,
@@ -470,6 +579,7 @@ export function createCloudVideoServer(overrides = {}) {
       .trim()
       .toLowerCase()
     const mime = VIDEO_MIMES.has(headerMime) ? headerMime : mimeFromVideoBytes(bytes)
+    if (job.asset) storedBytes = Math.max(0, storedBytes - job.asset.bytes.length)
     job.asset = { bytes, mime }
     storedBytes += bytes.length
     job.status = 'done'
@@ -477,6 +587,7 @@ export function createCloudVideoServer(overrides = {}) {
     job.errorStatus = 0
     job.progress = 100
     job.updatedAt = Date.now()
+    persistState()
     return { kind: 'done' }
   }
 
@@ -486,7 +597,8 @@ export function createCloudVideoServer(overrides = {}) {
    */
   async function pollJob(job, clientSignal) {
     if (job.status === 'done') return { status: 200, body: assetBody(job) }
-    if (job.status === 'canceled') return { status: 200, body: { ok: false, error: '任务已取消' } }
+    if (job.status === 'canceled' || job.cancelRequested)
+      return { status: 200, body: { ok: false, error: '任务已取消' } }
     if (job.status === 'error') return { status: 200, body: { ok: false, error: job.error } }
 
     const now = Date.now()
@@ -559,6 +671,7 @@ export function createCloudVideoServer(overrides = {}) {
     }
     if (parsed.status === 'pending') {
       if (typeof parsed.progress === 'number') job.progress = parsed.progress
+      persistState()
       return { status: 200, body: pendingBody(job) }
     }
 
@@ -566,6 +679,7 @@ export function createCloudVideoServer(overrides = {}) {
     job.progress = 100
     const dl = await downloadContent(job, clientSignal)
     if (dl.kind === 'aborted') return abortedResult
+    if (dl.kind === 'canceled') return { status: 200, body: { ok: false, error: '任务已取消' } }
     if (dl.kind === 'transient') return { status: dl.status, body: { ok: false, error: dl.error } }
     if (dl.kind === 'done') return { status: 200, body: assetBody(job) }
     // 状态端点对任务失败统一返回 200 { ok:false, error }，让前端按非重试错误结束轮询
@@ -573,7 +687,7 @@ export function createCloudVideoServer(overrides = {}) {
   }
 
   /** 提交上游视频任务（POST {base}/videos）并处理结果；永不抛错。 */
-  async function runGenerate(request, key, clientSignal) {
+  async function runGenerate(request, key, clientSignal, fp = '') {
     const fail = (status, error, headers) => ({ status, body: { ok: false, error }, ...(headers ? { headers } : {}) })
     const abortedResult = { status: 499, body: { ok: false, error: '请求已取消' } }
     const timeoutResult = () => ({
@@ -646,7 +760,7 @@ export function createCloudVideoServer(overrides = {}) {
       } catch {
         // 2xx 但非 JSON：绑定一个 error job，避免相同幂等键重试时重复提交上游
         const error = '上游视频接口返回的不是合法 JSON'
-        const job = createJob(key, request, { status: 'error', error, errorStatus: 502 })
+        const job = createJob(key, request, { status: 'error', error, errorStatus: 502, fp })
         if (job) return fail(502, error)
         return fail(429, `视频任务数已满（${config.maxJobs}），请稍后重试`, { 'retry-after': '2' })
       }
@@ -661,6 +775,7 @@ export function createCloudVideoServer(overrides = {}) {
           upstreamId: parsed.upstreamId || '',
           error,
           errorStatus: 400,
+          fp,
         })
         if (job) return { status: 400, body: { ok: false, error } }
         return fail(429, `视频任务数已满（${config.maxJobs}），请稍后重试`, { 'retry-after': '2' })
@@ -668,7 +783,7 @@ export function createCloudVideoServer(overrides = {}) {
 
       if (!parsed.upstreamId) {
         const error = '上游视频响应缺少合法的任务 id'
-        const job = createJob(key, request, { status: 'error', error, errorStatus: 502 })
+        const job = createJob(key, request, { status: 'error', error, errorStatus: 502, fp })
         if (job) return fail(502, error)
         return fail(429, `视频任务数已满（${config.maxJobs}），请稍后重试`, { 'retry-after': '2' })
       }
@@ -677,6 +792,7 @@ export function createCloudVideoServer(overrides = {}) {
         upstreamId: parsed.upstreamId,
         progress: parsed.progress,
         cost,
+        fp,
       })
       if (!job) {
         return fail(429, `视频任务数已满（${config.maxJobs}），请稍后重试`, { 'retry-after': '2' })
@@ -690,6 +806,7 @@ export function createCloudVideoServer(overrides = {}) {
       job.progress = 100
       const dl = await downloadContent(job, clientSignal)
       if (dl.kind === 'aborted') return abortedResult
+      if (dl.kind === 'canceled') return { status: 200, body: { ok: false, error: '任务已取消' } }
       if (dl.kind === 'transient') return { status: 200, body: pendingBody(job) }
       if (dl.kind === 'done') return { status: 200, body: assetBody(job) }
       return { status: job.errorStatus || 502, body: { ok: false, error: job.error } }
@@ -764,10 +881,18 @@ export function createCloudVideoServer(overrides = {}) {
     if (job.status === 'canceled') return { status: 200, body: { ok: true, canceled: true } }
     if (job.status === 'error') return { status: 200, body: { ok: true, canceled: false, status: 'error' } }
 
+    // 同步标记取消意图并立即中止在途下载，防止 cancelUpstream 网络窗口内下载完成写回 asset（M-012/F-10）
+    job.cancelRequested = true
+    const activeDl = downloads.get(job.id)
+    if (activeDl) activeDl.ac.abort()
+
     if (job.upstreamId) {
       const result = await cancelUpstream(job, clientSignal)
       if (result.kind === 'aborted') return { status: 499, body: { ok: false, error: '请求已取消' } }
-      if (result.kind === 'error') return { status: result.status, body: { ok: false, error: result.error } }
+      if (result.kind === 'error') {
+        job.cancelRequested = false
+        return { status: result.status, body: { ok: false, error: result.error } }
+      }
     }
 
     if (job.asset) {
@@ -778,6 +903,7 @@ export function createCloudVideoServer(overrides = {}) {
     job.error = ''
     job.errorStatus = 0
     job.updatedAt = Date.now()
+    persistState()
     return { status: 200, body: { ok: true, canceled: true } }
   }
 
@@ -881,10 +1007,30 @@ export function createCloudVideoServer(overrides = {}) {
         const key = typeof rawKey === 'string' && rawKey.trim() ? rawKey.trim().slice(0, 200) : crypto.randomUUID()
 
         cleanupExpired()
+        // DEV-11：与 runGenerate 实际上游 payload 完全一致的请求指纹，同 key 异内容统一 409
+        const fp = sha256Hex(
+          stableJson(
+            buildUpstreamPayload(body, {
+              model: config.model,
+              size: config.videoSize,
+              allowedSeconds: config.allowedSeconds,
+            }),
+          ),
+        )
+        const conflictBody = IDEMPOTENCY_CONFLICT_BODY
+        const existingShared = sharedGenGroup.peek(key)
+        if (existingShared && existingShared.meta !== fp) {
+          json(res, 409, conflictBody)
+          return
+        }
         const existingId = idempotency.get(key)
         if (existingId) {
           const existing = jobs.get(existingId)
           if (existing) {
+            if (existing.fp !== fp) {
+              json(res, 409, conflictBody)
+              return
+            }
             const replay = replayExisting(existing)
             json(res, replay.status, replay.body, { 'x-idempotent-replay': '1' })
             return
@@ -892,26 +1038,13 @@ export function createCloudVideoServer(overrides = {}) {
           idempotency.delete(key)
         }
 
-        let task = inflight.get(key)
-        if (!task) {
-          const { ac, release } = newClientAbort(res)
-          task = (async () => {
-            try {
-              return await runGenerate(body, key, ac.signal)
-            } finally {
-              release()
-            }
-          })()
-          inflight.set(key, task)
-          task
-            .finally(() => {
-              if (inflight.get(key) === task) inflight.delete(key)
-            })
-            .catch(() => {})
+        const result = await sharedGenGroup.run(key, res, (taskSignal) => runGenerate(body, key, taskSignal, fp), fp)
+        if (res.writableEnded || res.destroyed) return
+        // M-013：仍在等待的客户端遇到 499 绝不裸 return 悬挂（server.timeout=0），映射为可重试 503 JSON 正常 end
+        if (result.status === 499) {
+          json(res, 503, { ok: false, error: '生成请求已被中止，请稍后重试' }, { 'retry-after': '1' })
+          return
         }
-
-        const result = await task
-        if (res.writableEnded || res.destroyed || result.status === 499) return
         json(res, result.status, result.body, result.headers || {})
         return
       }
@@ -1007,11 +1140,17 @@ export function createCloudVideoServer(overrides = {}) {
         server.once('error', reject)
         server.listen(port, config.host, resolve)
       })
+      loadStateAfterListen(server.address().port)
       return server.address().port
     },
     async close() {
+      persistState()
+      closed = true // 防止下方 jobs.clear() 或迟到回调把空状态覆盖到磁盘状态文件
       for (const ac of controllers) ac.abort()
       controllers.clear()
+      sharedGenGroup.abortAll()
+      for (const d of downloads.values()) d.ac.abort()
+      downloads.clear()
       await new Promise((resolve) => {
         server.close(resolve)
         server.closeAllConnections?.()

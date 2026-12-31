@@ -19,6 +19,8 @@ use std::time::Duration;
 static ALLOWED_PRIVATE_HOSTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 /// 本会话内用户通过原生确认框批准过的主机（小写、去重）；进程退出即清空。
 static APPROVED_PRIVATE_HOSTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+/// M-031：串行化白名单「快照读取 → 原生确认 → 生效写回」临界区，防并发模态框后旧快照覆盖
+static ALLOWED_HOSTS_UPDATE_LOCK: Mutex<()> = Mutex::new(());
 
 fn allowed_hosts() -> &'static Mutex<Vec<String>> {
     ALLOWED_PRIVATE_HOSTS.get_or_init(|| Mutex::new(Vec::new()))
@@ -54,22 +56,85 @@ pub(crate) fn sanitize_allowed_host(h: &str) -> Option<String> {
     }
 }
 
-/// 覆盖整个白名单（只保留格式合法的非空主机名）
+fn format_authority(host: &str, port: u16) -> String {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    if h.contains(':') {
+        format!("[{}]:{}", h.to_ascii_lowercase(), port)
+    } else {
+        format!("{}:{}", normalize_host(h), port)
+    }
+}
+
+/// 目标 URL 的规范 host:port（默认端口按 http/https 补齐为 80/443）。
+fn url_authority(url: &reqwest::Url) -> Option<String> {
+    let host = url.host_str()?;
+    let port = url.port_or_known_default()?;
+    Some(format_authority(host, port))
+}
+
+/// DEV-05：私网白名单项必须是显式 host:port（不接受无端口裸主机、路径、userinfo、端口 0/超界），
+/// 消除「批准 8189 一个端口连带豁免整个主机所有端口」的粒度问题。
+/// 手工解析端口而非依赖 URL.port()，避免 http:80/https:443 被 URL 规范化成 None 后丢失显式端口。
+pub(crate) fn sanitize_allowed_authority(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.contains('@')
+        || s.contains('/')
+        || s.contains('?')
+        || s.contains('#')
+        || s.chars().any(|c| c.is_whitespace())
+    {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let inner = &rest[..close];
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let port_str = rest[close + 1..].strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let port: u16 = port_str.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+        return Some(format!("[{}]:{}", inner.to_ascii_lowercase(), port));
+    }
+    let idx = s.rfind(':')?;
+    let host_part = &s[..idx];
+    let port_str = &s[idx + 1..];
+    if host_part.contains(':')
+        || port_str.is_empty()
+        || !port_str.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    let norm_host = sanitize_allowed_host(host_part)?;
+    Some(format!("{}:{}", norm_host, port))
+}
+
+/// 覆盖整个白名单（只保留格式合法的 host:port 项；无端口裸主机一律忽略）
 pub(crate) fn set_allowed_private_hosts(hosts: Vec<String>) {
     if let Ok(mut guard) = allowed_hosts().lock() {
         *guard = hosts
             .into_iter()
-            .filter_map(|h| sanitize_allowed_host(&h))
+            .filter_map(|h| sanitize_allowed_authority(&h))
             .collect();
     }
 }
 
-/// 目标 URL 的主机是否在 Rust 侧白名单内；命中则返回该主机名（供 check_target 放行）
+/// 目标 URL 的 host:port 是否在 Rust 侧白名单内；命中返回该精确 host:port（供 check_target 核对）
 pub(crate) fn allowed_host_for(url: &reqwest::Url) -> Option<String> {
-    let host = normalize_host(url.host_str()?);
+    let auth = url_authority(url)?;
     let guard = allowed_hosts().lock().ok()?;
-    if guard.iter().any(|h| h == &host) {
-        Some(host)
+    if guard.iter().any(|h| h == &auth) {
+        Some(auth)
     } else {
         None
     }
@@ -97,7 +162,7 @@ pub(crate) fn plan_host_update(
 /// 新主机放行确认文案（纯函数，供各平台原生对话框与单测共用）。
 pub(crate) fn confirm_message(hosts: &[String]) -> String {
     format!(
-        "PromptForge 请求放行以下内网/本机地址：\n\n{}\n\n放行后，应用可访问这些主机上的服务（如局域网 WebDAV / NAS、本机生成服务）。\n\n只有在你本人刚刚于设置中开启「允许私网 WebDAV」或配置了对应的本机/局域网服务时才点「是」。\n若非你本人操作，请点「否」（默认按钮）。",
+        "PromptForge 请求放行以下内网/本机地址（仅指定「主机:端口」生效，不豁免同主机其它端口）：\n\n{}\n\n放行后，应用仅可访问上述指定端口上的服务（如局域网 WebDAV / NAS、本机生成服务）。\n\n只有在你本人刚刚于设置中开启「允许私网 WebDAV」或配置了对应的本机/局域网服务时才点「是」。\n若非你本人操作，请点「否」（默认按钮）。",
         hosts.join("\n")
     )
 }
@@ -105,39 +170,10 @@ pub(crate) fn confirm_message(hosts: &[String]) -> String {
 /// 原生确认对话框（Windows MessageBox，默认按钮为「否」）。
 #[cfg(windows)]
 fn confirm_new_hosts(hosts: &[String]) -> bool {
-    use std::ffi::c_void;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn MessageBoxW(
-            hwnd: *mut c_void,
-            lp_text: *const u16,
-            lp_caption: *const u16,
-            u_type: u32,
-        ) -> i32;
-    }
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-    const MB_YESNO: u32 = 0x4;
-    const MB_ICONWARNING: u32 = 0x30;
-    const MB_DEFBUTTON2: u32 = 0x100;
-    const MB_TOPMOST: u32 = 0x40000;
-    const MB_SETFOREGROUND: u32 = 0x10000;
-    const IDYES: i32 = 6;
-
-    let text = confirm_message(hosts);
-    let text_w = wide(&text);
-    let cap_w = wide("PromptForge 安全确认");
-    let r = unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text_w.as_ptr(),
-            cap_w.as_ptr(),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
-        )
-    };
-    r == IDYES
+    crate::native_confirm::message_box_yesno_default_no(
+        &confirm_message(hosts),
+        "PromptForge 安全确认",
+    )
 }
 
 /// 非 Windows 原生确认对话框的统一等待上限：用户长时间不操作按拒绝处理（fail-closed），
@@ -291,10 +327,26 @@ fn confirm_new_hosts(_hosts: &[String]) -> bool {
 /// 覆盖私网白名单。新增主机必须经用户在原生对话框显式同意；拒绝的新主机不生效并返回错误。
 #[tauri::command]
 pub fn pf_set_allowed_hosts(hosts: Vec<String>) -> Result<(), String> {
+    apply_host_update_with_confirm(hosts, confirm_new_hosts)
+}
+
+/// 带注入确认回调的实现（单测用闭包替代真实原生弹窗，避免测试弹窗；生产传 confirm_new_hosts）。
+/// M-031：整个「approved 快照 → 确认 → approved 合并与 set_allowed_private_hosts 写回」在全局互斥锁内串行，
+/// 后进入者基于前者完成后的最新 approved 计算 plan_host_update，不会出现旧快照覆盖他人刚确认结果。
+pub(crate) fn apply_host_update_with_confirm<F>(
+    hosts: Vec<String>,
+    confirm: F,
+) -> Result<(), String>
+where
+    F: Fn(&[String]) -> bool,
+{
+    let _serial_guard = ALLOWED_HOSTS_UPDATE_LOCK
+        .lock()
+        .map_err(|_| "白名单更新锁失效".to_string())?;
     // 归一化 + 去重（保持稳定顺序）
     let mut requested: Vec<String> = Vec::new();
     for h in hosts {
-        if let Some(h) = sanitize_allowed_host(&h) {
+        if let Some(h) = sanitize_allowed_authority(&h) {
             if !requested.contains(&h) {
                 requested.push(h);
             }
@@ -308,8 +360,7 @@ pub fn pf_set_allowed_hosts(hosts: Vec<String>) -> Result<(), String> {
     };
     let mut rejected: Vec<String> = Vec::new();
     if !pending.is_empty() {
-        let granted = confirm_new_hosts(&pending);
-        // 审计留痕（stderr 进入启动日志，不记录凭据）
+        let granted = confirm(&pending);
         eprintln!(
             "[pf_set_allowed_hosts] 新主机用户{}：{}",
             if granted { "同意" } else { "拒绝" },
@@ -367,7 +418,7 @@ pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
                 || v4.is_multicast()
                 || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10（阿里云元数据）
                 || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18.0.0/15 基准测试
-                || (o[0] == 192 && o[1] == 0) // 192.0.0.0/24 IETF 协议分配
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24 IETF 协议分配（精确第三字节为 0，M-032）
         }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
@@ -427,23 +478,33 @@ pub(crate) fn check_target(
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err(format!("协议被拒绝（仅允许 http/https）：{}", url.scheme()));
     }
-    // 只有「目标主机等于用户放行的 WebDAV 主机」才跳过私网拦截
-    if let Some(host) = allow_private_host {
-        if url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host)) {
-            // 命中放行主机仍解析并逐地址校验：既允许局域网私网/环回，
+    // DEV-20：拒绝 URL 内嵌凭据（userinfo，如 https://user:pass@host/），避免与 vault 注入的
+    // Authorization 头优先级冲突或在 meta/错误串中回显口令。pf_fetch 与 pf_fetch_stream 每一跳
+    // 都经 check_target 校验，此处单点覆盖初始 URL 与所有重定向目标；错误串固定文案不含口令。
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("目标 URL 不允许内嵌凭据（userinfo），请改用凭据库注入认证".to_string());
+    }
+    // DEV-05：只有「目标 host:port 精确等于用户放行的 host:port」才跳过私网拦截（不再按纯主机豁免所有端口）
+    if let Some(allow) = allow_private_host {
+        let allow_norm = sanitize_allowed_authority(allow);
+        let target_auth = url_authority(url);
+        if allow_norm.is_some() && allow_norm == target_auth {
+            // 命中放行「主机:端口」仍解析并逐地址校验：既允许局域网私网/环回，
             // 也允许该主机解析到公网地址（坚果云等公网 WebDAV）；
             // 但云元数据/共享地址空间等敏感地址仍拒绝（DNS 重绑定收敛）。
-            let addrs: Vec<IpAddr> = (host, 0u16)
+            let host_str = url.host_str().unwrap_or("");
+            let port = url.port_or_known_default().unwrap_or(80);
+            let addrs: Vec<IpAddr> = (host_str, port)
                 .to_socket_addrs()
-                .map_err(|e| format!("放行主机解析失败：{host}（{e}）"))?
+                .map_err(|e| format!("放行主机端口解析失败：{host_str}:{port}（{e}）"))?
                 .map(|a| a.ip())
                 .collect();
             if addrs.is_empty() {
-                return Err(format!("放行主机解析为空：{host}"));
+                return Err(format!("放行主机端口解析为空：{host_str}:{port}"));
             }
             for ip in &addrs {
                 if !is_allowed_for_whitelisted_host(ip) {
-                    return Err(format!("放行主机解析到被禁止地址：{host} → {ip}"));
+                    return Err(format!("放行主机解析到被禁止地址：{host_str} → {ip}"));
                 }
             }
             return Ok(addrs);
@@ -572,4 +633,200 @@ pub(crate) fn allowlist_test_lock() -> std::sync::MutexGuard<'static, ()> {
     LOCK.get_or_init(|| Mutex::new(()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod n87_guard_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Arc;
+
+    #[test]
+    fn cidr_shared_vectors_match_rust_is_blocked_ip() {
+        let raw = include_str!("../../tests/fixtures/cidr-vectors.json");
+        let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+        for item in v["ips"].as_array().unwrap() {
+            let s = item["ip"].as_str().unwrap();
+            let ip: IpAddr = s.parse().unwrap_or_else(|e| panic!("parse {s}: {e}"));
+            let expected = item["blocked"].as_bool().unwrap();
+            assert_eq!(is_blocked_ip(ip), expected, "is_blocked_ip({s}) mismatch");
+        }
+        assert!(is_blocked_ip("192.0.0.8".parse().unwrap()));
+        assert!(!is_blocked_ip("192.0.1.8".parse().unwrap()));
+        assert!(!is_blocked_ip("192.0.255.1".parse().unwrap()));
+    }
+
+    struct GuardStateSnapshot {
+        approved: Vec<String>,
+        allowed: Vec<String>,
+    }
+
+    impl GuardStateSnapshot {
+        fn capture() -> Self {
+            let approved = approved_hosts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let allowed = allowed_hosts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            Self { approved, allowed }
+        }
+    }
+
+    impl Drop for GuardStateSnapshot {
+        fn drop(&mut self) {
+            if let Ok(mut a) = approved_hosts().lock() {
+                *a = self.approved.clone();
+            }
+            if let Ok(mut l) = allowed_hosts().lock() {
+                *l = self.allowed.clone();
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_allowlist_updates_serialize_confirm_and_keep_approved_union() {
+        let _test_lock = allowlist_test_lock();
+        let _snap = GuardStateSnapshot::capture();
+        if let Ok(mut a) = approved_hosts().lock() {
+            a.clear();
+        }
+        set_allowed_private_hosts(Vec::new());
+
+        let in_dialog = Arc::new(AtomicUsize::new(0));
+        let max_in_dialog = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for i in 0..4 {
+            let in_d = Arc::clone(&in_dialog);
+            let max_d = Arc::clone(&max_in_dialog);
+            handles.push(std::thread::spawn(move || {
+                let host = format!("n87-nas-{i}.lan:5005");
+                apply_host_update_with_confirm(vec![host], |pending| {
+                    let cur = in_d.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                    max_d.fetch_max(cur, AtomicOrdering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    assert!(!pending.is_empty());
+                    in_d.fetch_sub(1, AtomicOrdering::SeqCst);
+                    true
+                })
+            }));
+        }
+        for h in handles {
+            assert!(h.join().unwrap().is_ok());
+        }
+        assert_eq!(
+            max_in_dialog.load(AtomicOrdering::SeqCst),
+            1,
+            "确认框不得并发叠弹"
+        );
+        let approved = approved_hosts().lock().unwrap();
+        for i in 0..4 {
+            assert!(
+                approved.contains(&format!("n87-nas-{i}.lan:5005")),
+                "缺少已批准主机 {i}"
+            );
+        }
+        drop(approved);
+
+        // 先批准 keep-a，再在同请求里带 keep-a + 被拒 deny-b：被拒绝时 keep-a 仍在生效名单
+        assert!(
+            apply_host_update_with_confirm(vec!["keep-a.lan:8080".to_string()], |_| true).is_ok()
+        );
+        let r = apply_host_update_with_confirm(
+            vec!["keep-a.lan:8080".to_string(), "deny-b.lan:8080".to_string()],
+            |_| false,
+        );
+        assert!(r.is_err() && r.unwrap_err().contains("deny-b.lan:8080"));
+        let eff = allowed_hosts().lock().unwrap().clone();
+        assert!(
+            eff.contains(&"keep-a.lan:8080".to_string())
+                && !eff.contains(&"deny-b.lan:8080".to_string())
+        );
+    }
+}
+
+#[cfg(test)]
+mod n97_net_guard_tests {
+    use super::*;
+
+    #[test]
+    fn n97_check_target_rejects_url_userinfo_without_leaking_password() {
+        for raw in [
+            "https://alice:s3cretpw@8.8.8.8/dav/",
+            "http://bob:pw123@example.com/",
+            "https://tokenonly@8.8.8.8/",
+        ] {
+            let u = reqwest::Url::parse(raw).unwrap();
+            let err = check_target(&u, None).expect_err("带 userinfo 的目标应被拒绝");
+            assert!(
+                err.contains("userinfo") || err.contains("内嵌"),
+                "错误信息应说明拒绝原因：{err}"
+            );
+            assert!(
+                !err.contains("s3cretpw") && !err.contains("pw123"),
+                "错误信息不得泄露内嵌密码：{err}"
+            );
+        }
+        // 不带 userinfo 的正常公网目标仍放行
+        let ok = reqwest::Url::parse("https://8.8.8.8/dav/").unwrap();
+        assert!(check_target(&ok, None).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod n98_authority_tests {
+    use super::*;
+
+    #[test]
+    fn n98_sanitize_allowed_authority_requires_explicit_valid_port() {
+        assert_eq!(
+            sanitize_allowed_authority("NAS.LAN.:5005"),
+            Some("nas.lan:5005".to_string())
+        );
+        assert_eq!(
+            sanitize_allowed_authority(" 127.0.0.1:8189 "),
+            Some("127.0.0.1:8189".to_string())
+        );
+        assert_eq!(
+            sanitize_allowed_authority("[::1]:8189"),
+            Some("[::1]:8189".to_string())
+        );
+        for bad in [
+            "nas.lan",
+            "127.0.0.1",
+            "nas.lan:",
+            "nas.lan:0",
+            "nas.lan:99999",
+            "nas.lan:abc",
+            "[::1]",
+            "u:p@nas.lan:5005",
+            "nas.lan:5005/dav",
+            "nas.lan:5005?x=1",
+        ] {
+            assert!(
+                sanitize_allowed_authority(bad).is_none(),
+                "{bad} 应被拒绝（非显式合法 host:port）"
+            );
+        }
+    }
+
+    #[test]
+    fn n98_allowing_one_loopback_port_does_not_open_other_ports() {
+        let _lock = allowlist_test_lock();
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        apply_host_update_with_confirm(vec!["127.0.0.1:8189".to_string()], |_| true).unwrap();
+        assert_eq!(
+            allowed_host_for(&u("http://127.0.0.1:8189/promptforge")),
+            Some("127.0.0.1:8189".to_string())
+        );
+        // 同主机另一端口不得豁免
+        assert_eq!(allowed_host_for(&u("http://127.0.0.1:9199/")), None);
+        assert!(check_target(&u("http://127.0.0.1:9199/"), None).is_err());
+        assert!(check_target(&u("http://127.0.0.1:9199/"), Some("127.0.0.1:8189")).is_err());
+        // 同端口仍正常放行
+        assert!(check_target(&u("http://127.0.0.1:8189/"), Some("127.0.0.1:8189")).is_ok());
+        set_allowed_private_hosts(Vec::new());
+    }
 }

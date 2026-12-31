@@ -3,7 +3,7 @@
  * 从 actions.ts 拆出；外部调用方仍经由 actions.ts 门面导入。
  */
 import { db, getSetting, setSetting } from './db.ts'
-import type { Prompt } from './types.ts'
+import type { EntityKind, ProjectBundle, Prompt, Shot, VideoProject } from './types.ts'
 import { batchPatchOf, mergeTags, type BatchEditForm } from './batch.ts'
 import { isPrompt, isGroup, isTag, isSource } from './prompt-meta.ts'
 import { mergeTagArrays } from './tagmanage.ts'
@@ -15,6 +15,7 @@ import { requestReload, setShortcutBindings, toast } from './uibridge.ts'
 import { getLang, translate } from './i18n.ts'
 import { commit, pushUndoToast } from './actions-core.ts'
 import { clearConflict } from './sync-run.ts'
+import { removeTombstonesFromTable } from './tombstones.ts'
 
 export async function batchPatch(
   ids: string[],
@@ -76,13 +77,6 @@ export async function applyBatchEdit(ids: string[], form: BatchEditForm): Promis
   return next.length
 }
 
-/** 批量写入（单次 bulkPut + 单个撤销事件），供 batchAddTag 等复用 */
-export async function batchBulkPut(next: Prompt[], before: Prompt[], message: string) {
-  await db.prompts.bulkPut(next)
-  commit(next)
-  pushUndoToast(before, message)
-}
-
 /**
  * 批量追加标签：在事务内重新读取目标行再合并，避免用调用方渲染闭包里的旧快照
  * 覆盖并发自动保存/计数等更新；返回实际更新条数。
@@ -130,23 +124,68 @@ export type ConflictChoice = 'keepLocal' | 'takeRemote' | 'keepBoth'
 export async function resolveConflict(cf: SyncConflict, choice: ConflictChoice): Promise<'unchanged' | 'applied'> {
   if (choice === 'keepLocal') return 'unchanged'
   if (choice === 'takeRemote') {
-    // 提升 updatedAt：不提会与远端同分再次冲突；提升后按 LWW 干净推送
     const raw = cf.remoteEntity
-    const next = { ...(raw as Record<string, unknown>), updatedAt: Date.now() }
-    if (cf.kind === 'prompt' && isPrompt(next)) {
-      const before = (await db.prompts.get(cf.id)) ?? null
-      await db.prompts.put(next)
+    const now = Date.now()
+
+    if (cf.kind === 'prompt') {
+      if (!isPrompt(raw)) return 'unchanged'
+      const next: Prompt = { ...raw, updatedAt: now }
+      const entityId = next.id
+      const before = (await db.prompts.get(entityId)) ?? null
+      await db.transaction('rw', db.prompts, db.tombstones, async () => {
+        await db.prompts.put(next)
+        await removeTombstonesFromTable(db.tombstones, [{ kind: 'prompt', id: entityId }])
+      })
       commit([next])
       if (before) pushUndoToast([before], translate(getLang(), 'domain.toast.takeRemote'))
       else toast(translate(getLang(), 'domain.toast.takeRemote'))
-    } else {
-      if (cf.kind === 'group' && isGroup(next)) await db.groups.put(next)
-      if (cf.kind === 'tag' && isTag(next)) await db.tags.put(next)
-      if (cf.kind === 'source' && isSource(next)) await db.sources.put(next)
+      return 'applied'
+    }
+
+    if (cf.kind === 'group' || cf.kind === 'tag' || cf.kind === 'source') {
+      const kind: EntityKind = cf.kind
+      if (kind === 'group' && !isGroup(raw)) return 'unchanged'
+      if (kind === 'tag' && !isTag(raw)) return 'unchanged'
+      if (kind === 'source' && !isSource(raw)) return 'unchanged'
+      const next: Record<string, unknown> = { ...(raw as Record<string, unknown>), updatedAt: now }
+      const entityId = typeof next.id === 'string' && next.id ? next.id : cf.id
+      await db.transaction('rw', db.groups, db.tags, db.sources, db.tombstones, async () => {
+        if (kind === 'group') await db.groups.put(next as never)
+        if (kind === 'tag') await db.tags.put(next as never)
+        if (kind === 'source') await db.sources.put(next as never)
+        await removeTombstonesFromTable(db.tombstones, [{ kind, id: entityId }])
+      })
       requestReload()
       toast(translate(getLang(), 'domain.toast.takeRemote'))
+      return 'applied'
     }
-    return 'applied'
+
+    if (cf.kind === 'project') {
+      // merge.ts mergeProjects 留档 remoteEntity 是 ProjectBundle { project, shots }；兼容裸 VideoProject
+      const pb = raw as ProjectBundle | undefined
+      const projRaw = pb && typeof pb === 'object' && 'project' in pb ? pb.project : raw
+      const proj = projRaw as VideoProject | undefined
+      if (!proj || typeof proj !== 'object' || typeof proj.id !== 'string' || typeof proj.title !== 'string') {
+        return 'unchanged'
+      }
+      const nextProj: VideoProject = { ...proj, updatedAt: now }
+      const shots: Shot[] | null = pb && Array.isArray(pb.shots) ? pb.shots : null
+      const pid = nextProj.id
+      await db.transaction('rw', db.projects, db.shots, db.tombstones, async () => {
+        await db.projects.put(nextProj)
+        if (shots) {
+          const oldKeys = await db.shots.where('projectId').equals(pid).primaryKeys()
+          if (oldKeys.length) await db.shots.bulkDelete(oldKeys)
+          if (shots.length) await db.shots.bulkPut(shots.map((s) => ({ ...s, projectId: pid })))
+        }
+        await removeTombstonesFromTable(db.tombstones, [{ kind: 'project', id: pid }])
+      })
+      requestReload()
+      toast(translate(getLang(), 'domain.toast.takeRemote'))
+      return 'applied'
+    }
+
+    return 'unchanged'
   }
   // keepBoth：同 id 实体不能并存两条，仅 prompt 有意义
   if (cf.kind !== 'prompt') return 'unchanged'
@@ -159,10 +198,10 @@ export async function resolveConflict(cf: SyncConflict, choice: ConflictChoice):
   return 'applied'
 }
 
-/** 逐条改判冲突并同步清除留档（状态更新/撤销/留档清理统一在此） */
+/** 逐条改判冲突并同步清除留档：keepLocal 为明确保留决策可清；其余只有真正写库成功才清除（PM-04） */
 export async function resolveSyncConflict(cf: SyncConflict, choice: ConflictChoice): Promise<'unchanged' | 'applied'> {
   const result = await resolveConflict(cf, choice)
-  await clearConflict(cf.id)
+  if (choice === 'keepLocal' || result === 'applied') await clearConflict(cf.id)
   return result
 }
 

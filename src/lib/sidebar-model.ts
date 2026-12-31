@@ -78,3 +78,27 @@ export function buildGroupStats(groups: Group[], byGroup: Map<string, number>): 
   for (const g of groups) visit(g.id)
   return { subtreeTotal, descendantCount, childrenOf, roots }
 }
+
+/** 收集某分组及其全部后代分组的 id（BFS + seen 防环保护；结果含 rootId 本身，供列表子树过滤使用） */
+export function collectSubtreeGroupIds(groups: { id: string; parentId?: string | null }[], rootId: string): string[] {
+  const childrenOf = new Map<string, string[]>()
+  for (const g of groups) {
+    const pk = g.parentId ?? ''
+    const arr = childrenOf.get(pk)
+    if (arr) arr.push(g.id)
+    else childrenOf.set(pk, [g.id])
+  }
+  const out: string[] = []
+  const seen = new Set<string>([rootId])
+  const queue = [rootId]
+  while (queue.length) {
+    const cur = queue.shift()!
+    out.push(cur)
+    for (const child of childrenOf.get(cur) ?? []) {
+      if (seen.has(child)) continue
+      seen.add(child)
+      queue.push(child)
+    }
+  }
+  return out
+}

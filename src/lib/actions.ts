@@ -21,7 +21,6 @@ export {
 export {
   batchPatch,
   applyBatchEdit,
-  batchBulkPut,
   addTagToPrompts,
   movePromptToGroup,
   resolveConflict,
@@ -49,6 +48,19 @@ export {
   deleteSource,
   type GroupCache,
 } from './organize-actions.ts'
-export { importRawPrompts, syncSource, type ImportOptions, type ImportResult } from './import-actions.ts'
+export {
+  importRawPrompts,
+  syncSource,
+  startSourceAutoSync,
+  stopSourceAutoSync,
+  runSourceAutoSyncTick,
+  shouldRunSourceAutoSync,
+  getSourcePolicySettings,
+  saveSourcePolicySettings,
+  renderSourceSyncMessage,
+  type ImportOptions,
+  type ImportResult,
+  type SourcePolicySettings,
+} from './import-actions.ts'
 export { importBundle, previewBundle, clearAllData, setProxy, saveNetAllowPrivate } from './backup-actions.ts'
 export { classifyImport, type ImportClass } from './importdecision.ts'

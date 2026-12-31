@@ -1,3 +1,4 @@
+import { stylePrefixedPrompt } from '../shared.mjs'
 /**
  * ComfyUI 桥接的纯逻辑：契约 → tokens → workflow，以及输出挑选。
  *
@@ -31,9 +32,7 @@ function hashSeed(value) {
 
 export function tokensForRequest(request, opts = {}) {
   const { project = {}, shot = {} } = request
-  const style = String(project.style || '').trim()
-  const body = String(shot.prompt || shot.action || '').trim()
-  const prompt = style && !body.startsWith(style) ? `${style}. ${body}` : body
+  const prompt = stylePrefixedPrompt(request)
   const { width, height } = aspectSize(project.aspect)
   const duration = Number(shot.durationSec) || 4
   const params = shot.params || {}

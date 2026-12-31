@@ -9,11 +9,12 @@
  *   - ImportDialog 备份包还原：合并式（按包内 id 更新/新增，本地其余条目保留；包内版本历史与项目一并还原，本地其他版本保留）
  *   - WebDAV 备份恢复（restoreBackup）：整库还原（authoritative）
  */
-import { db, setSetting } from './db.ts'
+import { db, SEED_DONE_SETTING_KEY, setSetting } from './db.ts'
 import type { Prompt, PromptVersion, SyncBundle } from './types.ts'
 import { canonicalEqual } from './canon.ts'
-import { parseExportedVersions } from './importdecision.ts'
-import { applyBundle, invalidateWebdavConfigCache, parseSyncBundleDetailed } from './sync.ts'
+import { applyBundle, invalidateWebdavConfigCache } from './sync.ts'
+import { parseBackupSmart } from './worker-client.ts'
+import { publishPromptsChanged } from './prompts-broadcast.ts'
 import { vaultClear } from './secret-vault.ts'
 import { clearLlmSessionKey } from './llm-key-session.ts'
 import { clearAssetStore } from './assets.ts'
@@ -26,20 +27,7 @@ import type { ProxyMode } from './importers.ts'
 
 /* ---------------- 备份包（统一管线） ---------------- */
 
-interface ParsedBackup {
-  bundle: SyncBundle
-  versions?: PromptVersion[]
-}
-
-/** 统一解析入口：严格字段级校验（与同步包同一套上限/归一），并解析可选版本历史 */
-function parseBackupBundle(json: string): ParsedBackup {
-  const { bundle, raw } = parseSyncBundleDetailed(json)
-  const versions = Object.prototype.hasOwnProperty.call(raw, 'versions')
-    ? parseExportedVersions(raw.versions, new Set(bundle.prompts.map((p) => p.id)))
-    : undefined
-  return { bundle, versions }
-}
-
+/** 解析统一走 worker-client.ts 的 parseBackupSmart：主线程与 Worker 共用 worker-tasks.ts 的 parseBackupText */
 interface BackupImportResult extends ImportResult {
   versions: number
   projects: number
@@ -65,7 +53,9 @@ async function summarizeBackup(bundle: SyncBundle, versions?: PromptVersion[]): 
       ids.push(p.id)
       continue
     }
-    if (canonicalEqual(prev, p)) {
+    // 与 applyBundle backupMerge 一致：本地 updatedAt 严格较新时不覆盖，计入 skipped（PM-02）
+    const localNewer = (prev.updatedAt ?? prev.createdAt ?? 0) > (p.updatedAt ?? p.createdAt ?? 0)
+    if (canonicalEqual(prev, p) || localNewer) {
       skipped++
       continue
     }
@@ -88,7 +78,8 @@ async function summarizeBackup(bundle: SyncBundle, versions?: PromptVersion[]): 
  * 备份包体检：不落库，仅按统一解析管线校验并统计「新增/更新/跳过/复活」与版本/项目数量。
  */
 export async function previewBundle(json: string): Promise<BackupImportResult> {
-  const { bundle, versions } = parseBackupBundle(json)
+  // 大备份（≥256 KiB）在 Worker 内完成 JSON.parse 与字段级校验，避免主线程长任务（DEV-14）
+  const { bundle, versions } = await parseBackupSmart(json)
   return summarizeBackup(bundle, versions)
 }
 
@@ -97,9 +88,10 @@ export async function previewBundle(json: string): Promise<BackupImportResult> {
  * 本地其余条目保留；包内版本历史与视频项目一并还原（版本按合并写入，不清空本地其他条目的历史）。
  */
 export async function importBundle(json: string): Promise<BackupImportResult> {
-  const { bundle, versions } = parseBackupBundle(json)
+  const { bundle, versions } = await parseBackupSmart(json)
   const stats = await summarizeBackup(bundle, versions)
-  await applyBundle(bundle, 0, false, versions, { mergeVersions: true })
+  // 备份合并还原走 backupMerge：本地较新不覆盖、恢复行清本地墓碑并防旧墓碑二次删除（PM-02）
+  await applyBundle(bundle, 0, false, versions, { mergeVersions: true, backupMerge: true })
   const lang = getLang()
   toast(
     translate(lang, 'domain.toast.importDone', {
@@ -150,6 +142,8 @@ export async function clearAllData() {
       await db.projectVersions.clear()
       await db.plans.clear()
       await db.settings.clear()
+      // PM-10：清空数据保留「用户已主动清空」持久标记，防止重启/下次进入自动重播示例数据
+      await db.settings.put({ key: SEED_DONE_SETTING_KEY, value: true })
     },
   )
   // 资产文件在 OPFS：只清表会留下无引用的媒体，必须在事务提交后删除
@@ -166,6 +160,8 @@ export async function clearAllData() {
   clearLlmSessionKey()
   engine.setAll([])
   setAllPrompts([])
+  // Table.clear() 不逐行触发 deleting 钩子：显式通知其它标签同步清空 store.prompts 与搜索索引
+  publishPromptsChanged()
 }
 
 export async function setProxy(mode: ProxyMode) {

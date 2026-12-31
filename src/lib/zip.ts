@@ -78,18 +78,24 @@ export function sanitizeAssetId(id: string): string {
   )
 }
 
-/** 同名文件追加 -2/-3，避免中央目录出现重复路径 */
-function uniqueName(name: string, seen: Map<string, number>): string {
-  const n = seen.get(name) ?? 0
-  seen.set(name, n + 1)
-  if (n === 0) return name
+/** 同名文件追加 -2/-3，且候选名本身也必须在已占用集合 used 中去重避让（M-101） */
+function uniqueName(name: string, seen: Map<string, number>, used: Set<string>): string {
   const slash = name.lastIndexOf('/')
   const dir = slash >= 0 ? name.slice(0, slash + 1) : ''
   const file = slash >= 0 ? name.slice(slash + 1) : name
   const dot = file.lastIndexOf('.')
   const base = dot > 0 ? file.slice(0, dot) : file
   const ext = dot > 0 ? file.slice(dot) : ''
-  return `${dir}${base}-${n + 1}${ext}`
+  let candidate = name
+  // seen 记录同名下次起始序号（均摊 O(1)），used 记录最终已写入中央目录的全部名字
+  let seq = Math.max(2, seen.get(name) ?? 2)
+  while (used.has(candidate)) {
+    candidate = `${dir}${base}-${seq}${ext}`
+    seq++
+  }
+  seen.set(name, seq)
+  used.add(candidate)
+  return candidate
 }
 
 export interface ZipSourceEntry {
@@ -105,6 +111,7 @@ export interface ZipSourceEntry {
 export async function createZipAsync(entries: ZipSourceEntry[]): Promise<Blob> {
   const enc = new TextEncoder()
   const seen = new Map<string, number>()
+  const usedNames = new Set<string>()
   const MAX_ENTRIES = 0xffff
   const MAX_TOTAL = 0x7fffffff
   if (entries.length > MAX_ENTRIES) {
@@ -116,7 +123,7 @@ export async function createZipAsync(entries: ZipSourceEntry[]): Promise<Blob> {
   let offset = 0
 
   for (const e of entries) {
-    const name = uniqueName(safeName(e.name), seen)
+    const name = uniqueName(safeName(e.name), seen, usedNames)
     const nameBytes = enc.encode(name)
     if (nameBytes.length > 0xffff) {
       throw new ZipLimitError(`ZIP 条目名过长（${nameBytes.length} 字节），请缩短文件名`)

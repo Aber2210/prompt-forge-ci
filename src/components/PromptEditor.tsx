@@ -81,6 +81,18 @@ interface Props {
 
 const EMPTY: Partial<Prompt> = { title: '', content: '', type: 'text', tags: [] }
 
+interface DraftSession {
+  /** 当前会话对应的 prop 目标标识（'__new__' 或 prompt.id） */
+  propKey: string | null
+  /** 已落库的行 id（新建首次 create 后回填），同会话后续写一律 update 该行 */
+  id: string | null
+  /** 已保存基线，用于脏判定与队列任务合并 */
+  baseline: Partial<Prompt>
+  creating: boolean
+  /** 用户显式选择「丢弃」后置 true：后续未执行写任务跳过，在途 create 落库后立即补偿删除（DEV-02） */
+  cancelled?: boolean
+}
+
 /** 防抖值：值稳定 ms 毫秒后才更新，用于给昂贵的派生计算（如全库相似条目）节流 */
 function useDebouncedValue<T>(value: T, ms: number): T {
   const [debounced, setDebounced] = useState(value)
@@ -93,7 +105,9 @@ function useDebouncedValue<T>(value: T, ms: number): T {
 
 export function PromptEditor({ prompt, groups, tags, sources, creating, allPrompts, onClose }: Props) {
   const { t } = useI18n()
-  const [draft, setDraft] = useState<Prompt | null>(null)
+  const [draft, setDraft] = useState<Prompt | null>(() =>
+    prompt ? { ...prompt } : creating ? ({ ...EMPTY } as Prompt) : null,
+  )
   const [tab, setTab] = useState<'edit' | 'vars' | 'history' | 'info'>('edit')
   const [preview, setPreview] = useState(false)
   const [previewHtml, setPreviewHtml] = useState('')
@@ -103,120 +117,213 @@ export function PromptEditor({ prompt, groups, tags, sources, creating, allPromp
   const setEditing = useUI((s) => s.setEditing)
   const { confirm, choose, node: confirmNode } = useConfirm()
 
-  // 草稿「基线」：当前 draft 是从哪份内容加载来的（新建 = EMPTY，编辑 = 该条目的加载时快照）。
-  // dirty 一律与基线比较，而非与实时 prompt/creating 比较——否则切换条目期间
-  // draft 还是旧草稿、prompt 已是新值，会误判脏、导致重复落库或误顶 updatedAt。
-  const baselineRef = useRef<Partial<Prompt>>(EMPTY)
-  // 保存中标志：落在 await 窗口内的双击/连按 Ctrl+S 忽略，防止二次落库
-  const savingRef = useRef(false)
+  const [previewError, setPreviewError] = useState('')
+  // 编辑会话：同一草稿从创建到首次落库共享同一个 session 对象；写队列里的任务各自持有其会话引用，
+  // 切换条目后旧会话的排队写仍落到旧行（或旧会话首次 create 回填的同一 id），绝不串到新草稿上。
+  const sessionRef = useRef<DraftSession>(
+    creating
+      ? { propKey: '__new__', id: null, baseline: EMPTY, creating: true }
+      : { propKey: prompt?.id ?? null, id: prompt?.id ?? null, baseline: prompt ?? EMPTY, creating: false },
+  )
   // 已通过 requestClose 显式保存/丢弃时置 true，避免卸载 cleanup 再次落库（尤其丢弃新建草稿）
   const skipUnmountFlushRef = useRef(false)
+  const closingRef = useRef(false)
+  const mountedRef = useRef(true)
+  const writeChainRef = useRef<Promise<unknown>>(Promise.resolve())
+  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  useEffect(() => {
-    // 切换/卸载前 flush 旧草稿，按「草稿是否有 id」决定落库方式（与新的 creating 无关）：
-    // - 既有条目：flush 保存（updatePrompt）
-    // - 新建草稿（无 id）：有内容时落库（createPrompt），否则 dirty=false 直接丢弃。
-    //   这里对新建草稿「落库但不断跳转」——用户经命令面板/列表切走时不静默丢稿，
-    //   与「空草稿不留垃圾」语义兼容（空表单 dirty=false，不会落库）。
-    if (dirty && draft) {
-      if (draft.id) void updatePrompt(draft.id, pickEditablePatch(draft) as Partial<Prompt>)
-      else void createPrompt(draft)
+  const dirty = useMemo(() => {
+    if (!draft) return false
+    // 与「本会话已保存基线」比较，覆盖 negative/tags/params/notes 等所有字段
+    return isDraftDirty(draft, sessionRef.current.baseline, [...DIRTY_FIELDS], [...DIRTY_JSON_FIELDS])
+  }, [draft])
+
+  // 卸载 cleanup / 队列任务只能读取最新一次渲染的值：每轮渲染同步更新 ref
+  const liveRef = useRef<{ dirty: boolean; draft: Prompt | null; creating: boolean }>({
+    dirty,
+    draft,
+    creating,
+  })
+  liveRef.current = { dirty, draft, creating }
+
+  const reportError = (e: unknown) => {
+    toast((e as Error)?.message || t('common.saveFailed'), 'error')
+  }
+
+  const markSavedBadge = () => {
+    if (!mountedRef.current) return
+    setSaved(true)
+    if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
+    savedTimerRef.current = setTimeout(() => {
+      if (mountedRef.current) setSaved(false)
+    }, 1500)
+  }
+
+  // 串行写队列 + 会话基线仲裁：所有写任务依次执行，落库前重算「该快照相对会话基线是否仍脏」。
+  // - 已被前序写保存的快照自动合并跳过（不重复写库）；
+  // - 新建草稿会话 create 成功即回填 session.id，后续排队写自动转为 update 同一行（绝不二次 create）；
+  // - 任何异常都在任务内捕获并 toast，返回 boolean，绝不产生 unhandledrejection（M-037/038/039/040）。
+  const enqueueDraftWrite = (session: DraftSession, snap: Prompt): Promise<boolean> => {
+    const run = async (): Promise<boolean> => {
+      try {
+        if (session.cancelled) return false
+        if (!isDraftDirty(snap, session.baseline, [...DIRTY_FIELDS], [...DIRTY_JSON_FIELDS])) return true
+        if (!session.id) {
+          const p = await createPrompt(snap)
+          // DEV-02：create 在途期间用户已选择「丢弃」——不进入编辑态回填，立即补偿删除刚落库的行
+          if (session.cancelled) {
+            try {
+              await deleteForever([p.id])
+            } catch {
+              // 尽力补偿删除，不让补偿异常中断串行队列
+            }
+            return false
+          }
+          session.id = p.id
+          session.baseline = p
+          if (mountedRef.current && sessionRef.current === session) {
+            session.propKey = p.id
+            session.creating = false
+            // 保留 await 期间的新输入，仅补上新行 id；父级 editingId 切到 p.id 后 effect 识别同会话不重置草稿
+            setDraft((cur) => (cur ? { ...cur, id: p.id } : { ...p }))
+            markSavedBadge()
+            toast(t('editor.created'))
+            setEditing(p.id)
+          }
+        } else {
+          const rowId = session.id
+          // 白名单过滤：只传可编辑字段，防止 stale draft 覆盖 favorite/pinned/status/usageCount
+          await updatePrompt(rowId, pickEditablePatch(snap) as Partial<Prompt>)
+          session.baseline = snap
+          if (mountedRef.current && sessionRef.current === session) {
+            setDraft((cur) => (cur ? { ...cur } : cur))
+            markSavedBadge()
+          }
+        }
+        return true
+      } catch (e) {
+        reportError(e)
+        return false
+      }
     }
-    const next = prompt ? { ...prompt } : creating ? ({ ...EMPTY } as Prompt) : null
-    baselineRef.current = creating ? EMPTY : (prompt ?? EMPTY)
+    const next = writeChainRef.current.then(run, run)
+    writeChainRef.current = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
+  }
+
+  // 最新 prompt / 写队列经 ref 读取：只在目标条目切换时重置会话，不因保存后 prompt 对象引用刷新或 draft 输入而重跑
+  const promptPropRef = useRef(prompt)
+  promptPropRef.current = prompt
+  const enqueueDraftWriteRef = useRef(enqueueDraftWrite)
+  enqueueDraftWriteRef.current = enqueueDraftWrite
+
+  // 切换/新建条目：旧会话若仍脏则经串行队列 flush（与在途写串行、按旧会话落库），再加载新条目草稿。
+  useEffect(() => {
+    const curSession = sessionRef.current
+    const pNow = promptPropRef.current
+    const targetKey = creating ? '__new__' : (prompt?.id ?? null)
+    if (targetKey === curSession.propKey && (targetKey !== null || liveRef.current.draft === null)) return
+    // 新建保存后 setEditing 触发短暂 prompt=null 过渡：会话已晋升新行 id，不清空正在编辑的草稿
+    if (!creating && !pNow && curSession.propKey !== '__new__' && curSession.propKey !== null && curSession.id) {
+      curSession.creating = false
+      return
+    }
+    const outgoing = liveRef.current.draft
+    if (outgoing) void enqueueDraftWriteRef.current(curSession, outgoing)
+    const nextSession: DraftSession = {
+      propKey: targetKey,
+      id: pNow?.id ?? null,
+      baseline: pNow ? pNow : EMPTY,
+      creating,
+    }
+    sessionRef.current = nextSession
+    const next = pNow ? { ...pNow } : creating ? ({ ...EMPTY } as Prompt) : null
     setDraft(next)
     setTab('edit')
     setPreview(false)
-    // 依赖仅随条目切换/新建触发；draft/dirty 由 liveRef 与上面的基线管理，不参与本 effect
+    // 依赖仅随条目切换/新建触发；draft 由 liveRef 读取最新值，pNow/enqueueDraftWrite 由 ref 读取
   }, [prompt?.id, creating])
 
-  // 预览按需渲染：marked + DOMPurify 是懒加载的，且输出已经过消毒
+  // 预览按需渲染：marked + DOMPurify 是懒加载的，且输出已经过消毒；失败必须复位 loading 并提示（M-038）
   useEffect(() => {
     if (!preview) {
       setPreviewHtml('')
+      setPreviewError('')
       setPreviewLoading(false)
       return
     }
     let cancelled = false
     setPreviewLoading(true)
-    void renderMarkdown(draft?.content ?? '').then((html) => {
-      if (cancelled) return
-      setPreviewHtml(html)
-      setPreviewLoading(false)
-    })
+    setPreviewError('')
+    void renderMarkdown(draft?.content ?? '')
+      .then((html) => {
+        if (cancelled) return
+        setPreviewHtml(html)
+        setPreviewLoading(false)
+      })
+      .catch((e: unknown) => {
+        if (cancelled) return
+        setPreviewHtml('')
+        setPreviewError((e as Error)?.message || String(e))
+        setPreviewLoading(false)
+      })
     return () => {
       cancelled = true
     }
   }, [preview, draft?.content])
 
-  const dirty = useMemo(() => {
-    if (!draft) return false
-    // 与「加载时基线」比较（新建 = EMPTY，编辑 = 加载时快照），覆盖 negative/tags/params/notes 等所有字段
-    return isDraftDirty(draft, baselineRef.current, [...DIRTY_FIELDS], [...DIRTY_JSON_FIELDS])
-  }, [draft])
-
-  // 卸载 cleanup 只能读取最新一次渲染的值：每轮渲染同步更新 ref
-  const liveRef = useRef<{ dirty: boolean; draft: Prompt | null; creating: boolean }>({
-    dirty: false,
-    draft: null,
-    creating: false,
-  })
-  liveRef.current = { dirty, draft, creating }
-
-  const save = async () => {
-    // 空草稿 / 无改动不保存（与保存按钮 disabled 一致，也挡住 Ctrl+S 保存空表单）
-    if (!draft || !dirty) return
-    // 重入保护：落在 await 窗口内的双击/连按 Ctrl+S 忽略，防止二次落库
-    if (savingRef.current) return
-    savingRef.current = true
-    try {
-      const d = draft
-      if (creating || !d.id) {
-        const p = await createPrompt(d)
-        // 落库后把基线指向新建条目、并同步本地草稿——否则 setEditing 触发 flush effect 时
-        // 旧草稿仍无 id 且相对基线「恒脏」，会二次 createPrompt 产生重复条目
-        baselineRef.current = p
-        setDraft(p)
-        setEditing(p.id)
-        setSaved(true)
-        setTimeout(() => setSaved(false), 1500)
-        toast(t('editor.created'))
-        return
-      }
-      // 白名单过滤：只传可编辑字段，防止 stale draft 覆盖 favorite/pinned/status/usageCount
-      await updatePrompt(d.id, pickEditablePatch(d) as Partial<Prompt>)
-      // 基线 = 已保存内容；函数式 setDraft 用「当前最新草稿」造新引用触发 dirty 重算，
-      // 而不是用 await 前的旧快照 d 回写——否则 await 窗口内新输入会被静默覆盖丢失。
-      baselineRef.current = d
-      setDraft((cur) => ({ ...(cur ?? d) }))
-      setSaved(true)
-      setTimeout(() => setSaved(false), 1500)
-    } finally {
-      savingRef.current = false
-    }
+  // 统一保存入口：永不 reject；成功返回 true，失败 toast 后返回 false。
+  // 不在此处用 savingRef 直接丢弃请求——交给串行队列按会话基线合并，避免在途期间新输入被静默丢弃。
+  const save = async (): Promise<boolean> => {
+    const session = sessionRef.current
+    const snap = liveRef.current.draft
+    if (!snap) return true
+    if (!isDraftDirty(snap, session.baseline, [...DIRTY_FIELDS], [...DIRTY_JSON_FIELDS])) return true
+    return enqueueDraftWrite(session, snap)
   }
 
-  // 最新 save 的 ref：定时器/快捷键触发时拿最新闭包，
-  // effect 依赖数组就不必放 save（放了会每次渲染重建定时器）。
   const saveRef = useRef(save)
   saveRef.current = save
 
-  // 卸载兜底 flush：requestClose 的显式保存/丢弃已置 skip；「在工作室中打开」等
-  // 直接卸载路径没有 flush，用 cleanup + liveRef 把未保存草稿落库。
+  // DEV-01：关闭前排空保存——requestClose 的 await save 期间用户可能继续输入，
+  // 只要最新草稿相对已保存基线仍脏就继续排入同一串行写链，直到干净且队列排空后再关闭。
+  const flushForClose = async (session: DraftSession): Promise<boolean> => {
+    for (let round = 0; round < 25; round++) {
+      const snap = liveRef.current.draft
+      if (!snap || session.cancelled) return true
+      if (isDraftDirty(snap, session.baseline, [...DIRTY_FIELDS], [...DIRTY_JSON_FIELDS])) {
+        const ok = await enqueueDraftWrite(session, snap)
+        if (!ok) return false
+      }
+      await writeChainRef.current.catch(() => undefined)
+      const after = liveRef.current.draft
+      if (!after || session.cancelled) return true
+      if (!isDraftDirty(after, session.baseline, [...DIRTY_FIELDS], [...DIRTY_JSON_FIELDS])) return true
+    }
+    const lastSnap = liveRef.current.draft
+    if (!lastSnap || session.cancelled) return true
+    return enqueueDraftWrite(session, lastSnap)
+  }
+
+  // 卸载兜底 flush：requestClose 显式保存/丢弃已置 skip；「在工作室中打开」等直接卸载路径
+  // 同样入队串行链（即便上一轮保存仍在 await 也不跳过，排在它之后把最新 draft 落库，M-040）。
   useEffect(() => {
+    mountedRef.current = true
     return () => {
-      if (skipUnmountFlushRef.current || savingRef.current) return
-      const s = liveRef.current
-      if (!s.dirty || !s.draft) return
-      if (s.draft.id) void updatePrompt(s.draft.id, pickEditablePatch(s.draft) as Partial<Prompt>)
-      else void createPrompt(s.draft)
+      mountedRef.current = false
+      if (savedTimerRef.current) clearTimeout(savedTimerRef.current)
+      if (skipUnmountFlushRef.current) return
+      const session = sessionRef.current
+      const s = liveRef.current.draft
+      if (!s) return
+      void enqueueDraftWriteRef.current(session, s).catch(() => undefined)
     }
   }, [])
 
   // 自动保存：1.4s 防抖 + 5s 最长等待。
-  // 纯防抖会被连续打字无限重置（一次都落不了库），而卸载时 cleanup 又会取消
-  // 最后一个待执行的定时器——两者叠加就是「长时间输入后关闭 = 静默丢稿」。
-  // maxWait 保证持续输入也会周期落库；关闭路径另有 requestClose 强制 flush。
   const dirtySinceRef = useRef<number | null>(null)
   useEffect(() => {
     // 新建草稿（creating）不参与自动保存——「首次保存才落库、取消不留垃圾条目」的承诺
@@ -230,7 +337,7 @@ export function PromptEditor({ prompt, groups, tags, sources, creating, allPromp
     const delay = decision.shouldSave ? 0 : decision.delay
     const timer = setTimeout(() => {
       dirtySinceRef.current = null
-      void saveRef.current()
+      void saveRef.current().catch(() => undefined)
     }, delay)
     return () => clearTimeout(timer)
   }, [draft, dirty, creating])
@@ -246,9 +353,12 @@ export function PromptEditor({ prompt, groups, tags, sources, creating, allPromp
     return () => window.removeEventListener('beforeunload', onUnload)
   }, [dirty])
 
-  /** 关闭抽屉：编辑态有未保存内容先 flush 落库；新建草稿问一次「保存 / 丢弃」，空草稿直接丢弃 */
+  /** 关闭抽屉：编辑态有未保存内容先 flush 落库（保存失败留在编辑器内提示，不丢现场）；新建草稿问「保存 / 丢弃」 */
   const requestClose = () => {
+    if (closingRef.current) return
     if (!dirty || !draft) {
+      // 不设 skip：交给卸载对账任务在执行时比会话基线；无变化是零写库 no-op，
+      // 若存在更早的在途保存则能把「在途期间改回基线」的最终内容对账回草稿
       onClose()
       return
     }
@@ -260,13 +370,26 @@ export function PromptEditor({ prompt, groups, tags, sources, creating, allPromp
           { label: t('editor.discard'), value: 'discard', variant: 'ghost' },
         ],
         (v) => {
-          if (v === 'save')
+          if (v === 'save') {
+            if (closingRef.current) return
+            closingRef.current = true
             void (async () => {
-              await save()
-              skipUnmountFlushRef.current = true
-              onClose()
+              try {
+                const ok = await flushForClose(sessionRef.current)
+                if (!ok) {
+                  closingRef.current = false
+                  return
+                }
+                skipUnmountFlushRef.current = true
+                onClose()
+              } catch (e) {
+                closingRef.current = false
+                reportError(e)
+              }
             })()
-          else if (v === 'discard') {
+          } else if (v === 'discard') {
+            // DEV-02：标记会话作废，在途 create 完成后会自行补偿删除，未执行的排队写不再落库
+            sessionRef.current.cancelled = true
             skipUnmountFlushRef.current = true
             onClose()
           }
@@ -274,10 +397,20 @@ export function PromptEditor({ prompt, groups, tags, sources, creating, allPromp
       )
       return
     }
+    closingRef.current = true
     void (async () => {
-      await save()
-      skipUnmountFlushRef.current = true
-      onClose()
+      try {
+        const ok = await flushForClose(sessionRef.current)
+        if (!ok) {
+          closingRef.current = false
+          return
+        }
+        skipUnmountFlushRef.current = true
+        onClose()
+      } catch (e) {
+        closingRef.current = false
+        reportError(e)
+      }
     })()
   }
 
@@ -286,7 +419,7 @@ export function PromptEditor({ prompt, groups, tags, sources, creating, allPromp
       // 编辑器内保存不做 inField 判定（正文就是字段）；精确匹配防 Shift+Ctrl+S 误触发
       if (matchesAction(e, 'saveEditor', useUI.getState().shortcutBindings)) {
         e.preventDefault()
-        void saveRef.current()
+        void saveRef.current().catch(() => undefined)
       }
     }
     window.addEventListener('keydown', onKey)
@@ -308,9 +441,13 @@ export function PromptEditor({ prompt, groups, tags, sources, creating, allPromp
     () => renderPrompt(draft?.content ?? '', draft?.variables ?? []),
     [draft?.content, draft?.variables],
   )
+  const draftHasValue = draft !== null
+  const draftContentText = draft?.content ?? ''
+  const draftMessagesArr = draft?.messages
+  const draftNegativeText = draft?.negative
   const detected = useMemo(
-    () => (draft ? collectDraftVariables(draft.content, draft.messages, draft.negative) : []),
-    [draft?.content, draft?.messages, draft?.negative],
+    () => (draftHasValue ? collectDraftVariables(draftContentText, draftMessagesArr, draftNegativeText) : []),
+    [draftHasValue, draftContentText, draftMessagesArr, draftNegativeText],
   )
 
   if (!draft) return null
@@ -341,14 +478,17 @@ export function PromptEditor({ prompt, groups, tags, sources, creating, allPromp
           <div className="ml-auto flex items-center gap-1">
             {!creating && (
               <>
-                <IconButton title={t('ui.favorite')} onClick={() => void toggleFlag(draft.id, 'favorite')}>
+                <IconButton
+                  title={t('ui.favorite')}
+                  onClick={() => void toggleFlag(draft.id, 'favorite').catch(reportError)}
+                >
                   <Star
                     size={15}
                     className={prompt?.favorite ? 'text-warn' : ''}
                     fill={prompt?.favorite ? 'currentColor' : 'none'}
                   />
                 </IconButton>
-                <IconButton title={t('ui.pin')} onClick={() => void toggleFlag(draft.id, 'pinned')}>
+                <IconButton title={t('ui.pin')} onClick={() => void toggleFlag(draft.id, 'pinned').catch(reportError)}>
                   <Pin size={15} className={prompt?.pinned ? 'text-accent' : ''} />
                 </IconButton>
                 <IconButton title={t('editor.tryRunTitle')} onClick={() => useUI.getState().setRunPrompt(draft)}>
@@ -382,7 +522,9 @@ export function PromptEditor({ prompt, groups, tags, sources, creating, allPromp
                 </IconButton>
                 <IconButton
                   title={prompt?.status === 'active' ? t('ui.archive') : t('ui.restore')}
-                  onClick={() => void setStatus([draft.id], prompt?.status === 'active' ? 'archived' : 'active')}
+                  onClick={() =>
+                    void setStatus([draft.id], prompt?.status === 'active' ? 'archived' : 'active').catch(reportError)
+                  }
                 >
                   <Archive size={15} />
                 </IconButton>
@@ -393,16 +535,25 @@ export function PromptEditor({ prompt, groups, tags, sources, creating, allPromp
                     if (prompt?.status === 'trashed') {
                       confirm(t('ui.deleteForeverConfirm'), () => {
                         void deleteForever([draft.id])
-                        onClose()
+                          .then(() => {
+                            skipUnmountFlushRef.current = true
+                            onClose()
+                          })
+                          .catch(reportError)
                       })
                     } else {
                       confirm(t('editor.moveToTrashConfirm'), () => {
-                        // N6 收口：先 flush dirty 草稿（保存）再移入回收站——否则 1.4~5s 自动保存
-                        // 窗口内未落库的改动会随 onClose 卸载静默丢失，回收站里留的是旧内容
+                        // N6 收口：先 flush dirty 草稿（保存）再移入回收站；保存失败给错误提示且不执行回收站状态修改（M-039）
                         void (async () => {
-                          await save()
-                          await setStatus([draft.id], 'trashed')
-                          onClose()
+                          try {
+                            const ok = await save()
+                            if (!ok) return
+                            await setStatus([draft.id], 'trashed')
+                            skipUnmountFlushRef.current = true
+                            onClose()
+                          } catch (e) {
+                            reportError(e)
+                          }
                         })()
                       })
                     }
@@ -412,7 +563,7 @@ export function PromptEditor({ prompt, groups, tags, sources, creating, allPromp
                 </IconButton>
               </>
             )}
-            <Button variant="primary" size="sm" onClick={() => void save()} disabled={!dirty}>
+            <Button variant="primary" size="sm" onClick={() => void save().catch(() => undefined)} disabled={!dirty}>
               {t('ui.save')}
             </Button>
             <IconButton aria-label={t('ui.close')} title={t('ui.close')} onClick={requestClose}>
@@ -570,6 +721,13 @@ export function PromptEditor({ prompt, groups, tags, sources, creating, allPromp
                 (previewLoading ? (
                   <div className="rounded-xl border border-border bg-surface-2 p-3 text-[12px] text-fg-subtle">
                     {t('editor.rendering')}
+                  </div>
+                ) : previewError ? (
+                  <div
+                    className="rounded-xl border border-border bg-surface-2 p-3 text-[12px] text-danger"
+                    role="alert"
+                  >
+                    {previewError}
                   </div>
                 ) : previewHtml ? (
                   <div

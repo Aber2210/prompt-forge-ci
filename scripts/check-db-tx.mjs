@@ -125,7 +125,10 @@ await reset()
 await db.tombstones.put({ id: 't_old', kind: 'prompt', deletedAt: 100 })
 await applyBundle(mkBundle({ tombstones: [{ id: 't_keep', kind: 'prompt', deletedAt: 150 }] }), 0, true)
 const tombsAfter = await db.tombstones.toArray()
-check('墓碑还原：包内墓碑保留、包外墓碑清理', tombsAfter.length === 1 && tombsAfter[0].id === 't_keep')
+check(
+  '墓碑还原：包内墓碑保留、包外墓碑清理',
+  tombsAfter.length === 1 && (tombsAfter[0].entityId ?? tombsAfter[0].id) === 't_keep',
+)
 
 /* 7. 凭据保护：远端包 sources 不带 headers 时继承本机凭据列 */
 await reset()
