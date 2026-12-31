@@ -1,7 +1,7 @@
 {
   "name": "prompt-forge",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "现代化的开源 Prompt 管理器：多类型管理、云端链接导入、源管理、分组、全文检索、版本控制、万级条目虚拟滚动",
   "engines": {

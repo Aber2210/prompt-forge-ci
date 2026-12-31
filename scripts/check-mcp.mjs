@@ -13,7 +13,7 @@
  * 用法：node --experimental-strip-types scripts/check-mcp.mjs
  */
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -29,6 +29,7 @@ import { createChecker } from './_harness.mjs'
 const { check, summary } = createChecker()
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const PKG_VERSION = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8')).version
 const SERVER = path.join(ROOT, 'tools', 'promptforge-mcp', 'server.mjs')
 const CLI = path.join(ROOT, 'tools', 'promptforge-mcp', 'cli.mjs')
 const TIMEOUT_MS = 15000
@@ -379,7 +380,7 @@ try {
     init?.protocolVersion === '2025-03-26' &&
       init?.capabilities?.tools !== undefined &&
       init?.serverInfo?.name === 'promptforge-mcp' &&
-      init?.serverInfo?.version === '0.1.0',
+      init?.serverInfo?.version === PKG_VERSION,
     JSON.stringify(init?.serverInfo),
   )
   {

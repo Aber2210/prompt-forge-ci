@@ -18,7 +18,8 @@ import { fileURLToPath } from 'node:url'
 export const DEFAULT_PROTOCOL_VERSION = '2025-06-18'
 // 服务端支持的 MCP 协议版本列表（首项为默认最新版本；按 MCP 版本协商约定处理不支持版本）
 const SUPPORTED_PROTOCOL_VERSIONS = [DEFAULT_PROTOCOL_VERSION, '2025-03-26', '2024-11-05']
-export const SERVER_INFO = { name: 'promptforge-mcp', version: '0.1.0' }
+/** 版本号由 scripts/check-versions.mjs 与 check-mcp.mjs 锁定与根 package.json 一致（纯静态无导入期 I/O） */
+export const SERVER_INFO = { name: 'promptforge-mcp', version: '0.1.1' }
 export const SEARCH_DEFAULT_LIMIT = 10
 export const SEARCH_MAX_LIMIT = 50
 export const PREVIEW_MAX_CHARS = 160

@@ -1,6 +1,6 @@
 [package]
 name = "prompt-forge"
-version = "0.1.0"
+version = "0.1.1"
 description = "PromptForge —— 现代化提示词管理器"
 authors = ["PromptForge"]
 edition = "2021"

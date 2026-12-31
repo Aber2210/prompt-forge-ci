@@ -250,3 +250,33 @@ describe('PM-12 便携版（无 NSIS uninstall.exe）禁止应用内自动安装
     })
   })
 })
+
+describe('N112 版本 0.1.1 与跨清单/MCP 版本一致性', () => {
+  it('package.json / package-lock / Cargo.toml / Cargo.lock / tauri.conf 全部统一为 0.1.1', async () => {
+    const fs = await import('node:fs/promises')
+    const path = await import('node:path')
+    const root = process.cwd()
+    const pkg = JSON.parse(await fs.readFile(path.join(root, 'package.json'), 'utf8'))
+    const lock = JSON.parse(await fs.readFile(path.join(root, 'package-lock.json'), 'utf8'))
+    const tauriConf = JSON.parse(await fs.readFile(path.join(root, 'src-tauri/tauri.conf.json'), 'utf8'))
+    const cargo = await fs.readFile(path.join(root, 'src-tauri/Cargo.toml'), 'utf8')
+    const cargoLock = await fs.readFile(path.join(root, 'src-tauri/Cargo.lock'), 'utf8')
+    expect(pkg.version).toBe('0.1.1')
+    expect(lock.version).toBe('0.1.1')
+    expect(lock.packages[''].version).toBe('0.1.1')
+    expect(tauriConf.version).toBe('0.1.1')
+    expect(cargo).toMatch(/\[package\][\s\S]*?^version = "0\.1\.1"/m)
+    expect(cargoLock).toMatch(/name = "prompt-forge"\r?\nversion = "0\.1\.1"/)
+  })
+
+  it('MCP SERVER_INFO.version 与 package.json 版本一致且当前为 0.1.1', async () => {
+    const fs = await import('node:fs/promises')
+    const path = await import('node:path')
+    const { pathToFileURL } = await import('node:url')
+    const pkg = JSON.parse(await fs.readFile(path.join(process.cwd(), 'package.json'), 'utf8'))
+    const href = pathToFileURL(path.join(process.cwd(), 'tools/promptforge-mcp/server.mjs')).href
+    const mod = await import(/* @vite-ignore */ href)
+    expect(mod.SERVER_INFO.version).toBe(pkg.version)
+    expect(pkg.version).toBe('0.1.1')
+  })
+})
