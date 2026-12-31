@@ -710,6 +710,33 @@ fn clear_in_file(path: &Path) -> Result<(), String> {
     persist_entries_to(path, &HashMap::new())
 }
 
+/// LR-24 / DEV-09：清空整个凭据库前必须经原生确认（默认按钮「否」）。弹窗期间不持 vault 锁，避免跨线程死锁。
+fn clear_vault_in_file_with_confirm(path: &Path, confirm: &dyn Fn() -> bool) -> Result<(), String> {
+    let has_entries = {
+        let _guard = vault_lock();
+        !load_entries_from(path)?.is_empty()
+    };
+    if !has_entries {
+        return Ok(());
+    }
+    if !confirm() {
+        return Err("已取消或拒绝清空凭据库".to_string());
+    }
+    clear_in_file(path)
+}
+
+#[cfg(windows)]
+fn confirm_clear_vault() -> bool {
+    let text = "确定清空安全凭据库中的全部凭据吗？\n\n将永久删除已保存的 WebDAV 密码、自定义请求头、生成服务令牌与同步口令，此操作不可撤销。\n\n只有在你本人刚刚点击了「清空全部数据」并希望同时抹除所有凭据时才点「是」。\n若非你本人操作，请点「否」（默认按钮）。";
+    crate::native_confirm::message_box_yesno_default_no(text, "PromptForge 清空安全凭据库确认")
+}
+
+#[cfg(not(windows))]
+fn confirm_clear_vault() -> bool {
+    // 与 confirm_legacy_binding 一致：无原生确认框的平台 fail-closed（前端 supportsSecretVault 仅 Windows 启用）
+    false
+}
+
 fn status_in_file(path: &Path, id: &str) -> Result<Option<VaultStatus>, String> {
     validate_id(id)?;
     let _guard = vault_lock();
@@ -861,7 +888,7 @@ pub fn pf_vault_status(id: String) -> Result<Option<VaultStatus>, String> {
 #[tauri::command]
 pub fn pf_vault_clear() -> Result<(), String> {
     let path = vault_path()?;
-    clear_in_file(&path)
+    clear_vault_in_file_with_confirm(&path, &confirm_clear_vault)
 }
 
 /* ---------------- 同步口令 HMAC-SHA256（与 src/lib/syncauth.ts 兼容） ---------------- */
@@ -930,6 +957,18 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// LR-24 / DEV-09：HMAC 签名仅限同步包/备份包结构 JSON 对象（format 为 prompt-forge-sync 或 prompt-forge），
+/// 避免凭据库口令条目沦为可对任意字符串签名的预言机；验签端保持原宽容语义以兼容历史包验签。
+fn is_signable_sync_payload(payload: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(payload) {
+        Ok(serde_json::Value::Object(map)) => matches!(
+            map.get("format").and_then(|v| v.as_str()),
+            Some("prompt-forge-sync") | Some("prompt-forge")
+        ),
+        _ => false,
+    }
+}
+
 /// 用显式口令对同步载荷签名（返回标准 base64 签名）；与网页 WebCrypto 输出逐字节一致。
 pub(crate) fn sign_sync_payload_with_passphrase(
     passphrase: &str,
@@ -938,6 +977,9 @@ pub(crate) fn sign_sync_payload_with_passphrase(
 ) -> Result<String, String> {
     if payload.len() > MAX_HMAC_PAYLOAD_BYTES {
         return Err("签名载荷过大".to_string());
+    }
+    if !is_signable_sync_payload(payload) {
+        return Err("签名载荷不是合法的同步/备份包结构（须为 format=prompt-forge-sync 或 prompt-forge 的 JSON 对象）".to_string());
     }
     let salt = decode_salt(salt_b64)?;
     let key = derive_sync_key(passphrase, &salt);
@@ -1586,6 +1628,87 @@ mod tests {
     }
 
     #[test]
+    fn hmac_sign_rejects_non_sync_payload_oracle() {
+        // LR-24 / DEV-09：签名预言机只能签同步包/备份包结构 JSON，拒绝任意字符串/数组/伪 format
+        let pass = "pf-oracle-test-pass";
+        let salt = "AAECAwQFBgcICQoLDA0ODw==";
+        for bad in [
+            "payload",
+            "pf-e2e",
+            "not json at all",
+            "null",
+            "[1,2,3]",
+            "\"just a string\"",
+            "{\"format\":\"evil-format\",\"prompts\":[]}",
+            "{\"version\":2,\"title\":\"missing format\"}",
+        ] {
+            assert!(
+                sign_sync_payload_with_passphrase(pass, salt, bad).is_err(),
+                "非同步/备份包结构载荷不得签名：{bad}"
+            );
+        }
+        for good in [
+            r#"{"format":"prompt-forge-sync","version":2}"#,
+            r#"{"format":"prompt-forge","version":3,"prompts":[]}"#,
+        ] {
+            let sig = sign_sync_payload_with_passphrase(pass, salt, good)
+                .expect("合法同步/备份包 JSON 结构应允许签名");
+            assert!(verify_sync_payload_with_passphrase(pass, salt, good, &sig).unwrap());
+        }
+    }
+
+    #[test]
+    fn vault_clear_requires_confirm_when_non_empty() {
+        let path = temp_vault_path("clear-confirm");
+        cleanup(&path);
+        let calls = std::cell::Cell::new(0u32);
+
+        // 空库幂等成功且不触发确认弹窗
+        clear_vault_in_file_with_confirm(&path, &|| {
+            calls.set(calls.get() + 1);
+            false
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 0);
+
+        // 直接写入合法结构的 passphrase 条目 JSON（不经 DPAPI），使本测试在 Linux/macOS CI 同样真实执行
+        let entry = VaultEntry {
+            id: "webdav:passphrase".to_string(),
+            mode: "passphrase".to_string(),
+            scheme: LOCAL_SCHEME.to_string(),
+            host: LOCAL_HOST.to_string(),
+            port: 0,
+            sealed: "00ff".to_string(),
+            updated_at: 1,
+        };
+        assert!(entry_is_valid(&entry));
+        let mut seed = HashMap::new();
+        seed.insert(entry.id.clone(), entry);
+        persist_entries_to(&path, &seed).unwrap();
+
+        // 未确认（默认拒绝）→ 返回 Err 且条目原样保留
+        let denied = clear_vault_in_file_with_confirm(&path, &|| {
+            calls.set(calls.get() + 1);
+            false
+        });
+        assert!(denied.is_err());
+        assert_eq!(calls.get(), 1);
+        assert!(load_entries_from(&path)
+            .unwrap()
+            .contains_key("webdav:passphrase"));
+
+        // 显式确认 → 清空全部条目
+        clear_vault_in_file_with_confirm(&path, &|| {
+            calls.set(calls.get() + 1);
+            true
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 2);
+        assert!(load_entries_from(&path).unwrap().is_empty());
+        cleanup(&path);
+    }
+
+    #[test]
     fn passphrase_mode_is_local_and_never_injectable() {
         assert!(parse_binding_for_mode("passphrase", "https://dav.example.com").is_err());
         assert!(parse_binding_for_mode("basic", "local").is_err());
@@ -1672,14 +1795,12 @@ mod tests {
         assert!(!text.contains("pf-pass-中文"));
 
         let salt = "AAECAwQFBgcICQoLDA0ODw==";
-        let sig = sign_sync_payload_in_file(&path, "webdav:passphrase", salt, "payload").unwrap();
-        assert!(
-            verify_sync_payload_in_file(&path, "webdav:passphrase", salt, "payload", &sig).unwrap()
-        );
-        assert!(
-            !verify_sync_payload_in_file(&path, "webdav:passphrase", salt, "payload2", &sig)
-                .unwrap()
-        );
+        const P_A: &str = r#"{"format":"prompt-forge-sync","version":2,"prompts":[{"id":"a"}]}"#;
+        const P_B: &str = r#"{"format":"prompt-forge-sync","version":2,"prompts":[{"id":"b"}]}"#;
+        let sig = sign_sync_payload_in_file(&path, "webdav:passphrase", salt, P_A).unwrap();
+        assert!(verify_sync_payload_in_file(&path, "webdav:passphrase", salt, P_A, &sig).unwrap());
+        // P_B 同为合法同步包结构但内容不同 → 必须因 HMAC 摘要不匹配而验签失败
+        assert!(!verify_sync_payload_in_file(&path, "webdav:passphrase", salt, P_B, &sig).unwrap());
 
         // 口令条目不能作为 pf_fetch 的 authRef
         assert!(load_auth_refs_from(&path, &["webdav:passphrase".to_string()]).is_err());
@@ -1693,7 +1814,7 @@ mod tests {
             "https://dav.example.com",
         )
         .unwrap();
-        assert!(sign_sync_payload_in_file(&path, "webdav:password", salt, "payload").is_err());
+        assert!(sign_sync_payload_in_file(&path, "webdav:password", salt, P_A).is_err());
         assert!(load_auth_refs_from(&path, &["webdav:password".to_string()]).is_ok());
 
         // 旧 enc:v1 密文迁移到本地口令条目（需确认）
@@ -1717,16 +1838,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status.origin, "local");
-        let sig2 =
-            sign_sync_payload_in_file(&path, "webdav:passphrase-legacy", salt, "payload").unwrap();
-        assert!(verify_sync_payload_in_file(
-            &path,
-            "webdav:passphrase-legacy",
-            salt,
-            "payload",
-            &sig2
-        )
-        .unwrap());
+        let sig2 = sign_sync_payload_in_file(&path, "webdav:passphrase-legacy", salt, P_A).unwrap();
+        assert!(
+            verify_sync_payload_in_file(&path, "webdav:passphrase-legacy", salt, P_A, &sig2)
+                .unwrap()
+        );
         cleanup(&path);
     }
 

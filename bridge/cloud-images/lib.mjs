@@ -117,7 +117,30 @@ export function mimeFromBytes(value) {
  * 下载 URL 白名单：仅允许 http(s)、无内嵌凭据，且主机（含端口）与配置的上游 base URL 完全一致。
  * 前端无法影响该地址；上游返回的 URL 也不能把桥接引向第三方主机（防 SSRF/令牌外泄）。
  */
-export function isAllowedDownloadUrl(rawUrl, baseUrl) {
+/** 归一化可信下载 host 白名单：接受字符串数组或逗号分隔字符串，按精确 host / host:port 小写去重 */
+export function normalizeDownloadHosts(input) {
+  const list = Array.isArray(input) ? input : typeof input === 'string' ? input.split(',') : []
+  const out = []
+  for (const raw of list) {
+    const s = String(raw || '')
+      .trim()
+      .toLowerCase()
+    if (!s || s.includes('://') || s.includes('/') || s.includes('@') || /\s/.test(s)) continue
+    if (!/^[a-z0-9.[\]-]+(?::\d{1,5})?$/.test(s)) continue
+    if (s.includes(':')) {
+      const port = Number(s.slice(s.lastIndexOf(':') + 1))
+      if (!Number.isInteger(port) || port < 1 || port > 65535) continue
+    }
+    if (!out.includes(s)) out.push(s)
+  }
+  return out
+}
+
+/**
+ * 下载地址白名单校验：默认（第 3 参数缺省）只允许与上游同 host（保持原 SSRF 契约不变）；
+ * 显式配置 extraHosts（host 或 host:port）时额外放行精确匹配的 host，仍强制 http(s)、禁 userinfo、下载禁跟随重定向。
+ */
+export function isAllowedDownloadUrl(rawUrl, baseUrl, extraHosts = []) {
   if (typeof rawUrl !== 'string' || !rawUrl) return false
   let target
   let base
@@ -129,7 +152,9 @@ export function isAllowedDownloadUrl(rawUrl, baseUrl) {
   }
   if (target.protocol !== 'http:' && target.protocol !== 'https:') return false
   if (target.username || target.password) return false
-  return target.host.toLowerCase() === base.host.toLowerCase()
+  const host = target.host.toLowerCase()
+  if (host === base.host.toLowerCase()) return true
+  return normalizeDownloadHosts(extraHosts).includes(host)
 }
 
 /** 脱敏上游错误文本：去掉密钥原文、Bearer 头与常见 sk- 形态，压缩空白 */

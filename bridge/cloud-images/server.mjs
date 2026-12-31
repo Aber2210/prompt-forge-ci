@@ -40,6 +40,7 @@ import {
   mapUpstreamError,
   mimeFromBytes,
   normalizeBaseUrl,
+  normalizeDownloadHosts,
   sanitizeText,
   validateGenerateRequest,
 } from './lib.mjs'
@@ -63,6 +64,7 @@ export function defaultConfig(overrides = {}) {
     cacheTtlMs: 10 * 60 * 1000,
     cacheMaxEntries: 32,
     cacheMaxBytes: 64 * 1024 * 1024,
+    downloadHosts: [],
   }
   const defined = Object.fromEntries(Object.entries(overrides).filter(([, v]) => v !== undefined))
   const cfg = { ...base, ...defined }
@@ -80,6 +82,7 @@ export function defaultConfig(overrides = {}) {
   cfg.cacheTtlMs = Math.max(1000, Number(cfg.cacheTtlMs) || base.cacheTtlMs)
   cfg.cacheMaxEntries = Math.max(1, Math.floor(Number(cfg.cacheMaxEntries) || base.cacheMaxEntries))
   cfg.cacheMaxBytes = Math.max(1024, Number(cfg.cacheMaxBytes) || base.cacheMaxBytes)
+  cfg.downloadHosts = normalizeDownloadHosts(cfg.downloadHosts)
   return cfg
 }
 
@@ -97,6 +100,7 @@ export function configFromEnv(env = process.env) {
     timeoutMs: num(env.PF_CLOUD_TIMEOUT_MS),
     maxImageBytes: num(env.PF_CLOUD_MAX_IMAGE_BYTES),
     maxConcurrent: num(env.PF_CLOUD_MAX_CONCURRENT),
+    downloadHosts: env.PF_CLOUD_DOWNLOAD_HOSTS || undefined,
   }
 }
 
@@ -153,6 +157,8 @@ export function createCloudBridgeServer(overrides = {}) {
 
   /** 幂等结果缓存：key → { body, bytes, storedAt, fp }（fp 绑定请求内容指纹；已完成结果持久化到本地 JSON） */
   const cache = new Map()
+  /** LR-19 / DEV-04：504 超时冷却守卫（仅内存 key → { fp, until }）：防止超时刚结束就被客户端自动重试重复打上游 */
+  const timeoutGuards = new Map()
   let cacheBytes = 0
   let stateFile = null
   let closed = false
@@ -252,7 +258,7 @@ export function createCloudBridgeServer(overrides = {}) {
    * 调用上游并产出契约结果。永不抛出：所有失败都映射为 { status, body }。
    * 返回 status=499 表示客户端已断开，调用方无需再写响应。
    */
-  async function generateUpstream(request, clientSignal) {
+  async function generateUpstream(request, clientSignal, idempotencyKey) {
     const timeoutSignal = AbortSignal.timeout(config.timeoutMs)
     const signal = clientSignal ? AbortSignal.any([timeoutSignal, clientSignal]) : timeoutSignal
     const abortedResult = { status: 499, body: { ok: false, error: '请求已取消' } }
@@ -263,6 +269,11 @@ export function createCloudBridgeServer(overrides = {}) {
     const fail = (status, error) => ({ status, body: { ok: false, error } })
     const errText = (e) => sanitizeText(e instanceof Error ? e.message : String(e), config.apiKey).slice(0, 200)
 
+    // LR-19 / DEV-04：向支持幂等的上游透传由桥接幂等键派生的稳定 ASCII 幂等键（同一桥接 key 恒定不变）
+    const upstreamIdemKey = idempotencyKey
+      ? `pf-img-${crypto.createHash('sha256').update(String(idempotencyKey)).digest('hex')}`
+      : undefined
+
     const payload = buildUpstreamPayload(request, { model: config.model })
     let upstreamRes
     try {
@@ -271,6 +282,7 @@ export function createCloudBridgeServer(overrides = {}) {
         headers: {
           'content-type': 'application/json',
           authorization: `Bearer ${config.apiKey}`,
+          ...(upstreamIdemKey ? { 'idempotency-key': upstreamIdemKey } : {}),
         },
         body: JSON.stringify(payload),
         signal,
@@ -322,9 +334,12 @@ export function createCloudBridgeServer(overrides = {}) {
       return assetResult(bytes, mimeFromBytes(bytes))
     }
 
-    // url 分支：只允许同上游主机；不跟随重定向（redirect: 'error'）；不带 Authorization 头
-    if (!isAllowedDownloadUrl(extracted.url, config.baseUrl)) {
-      return fail(502, '上游图片 URL 主机不在允许范围（仅允许同上游主机的 http(s) 地址）')
+    // url 分支：默认只允许同上游主机（可用 downloadHosts 配置额外可信 host / host:port）；不跟随重定向（redirect: 'error'）；不带 Authorization 头
+    if (!isAllowedDownloadUrl(extracted.url, config.baseUrl, config.downloadHosts)) {
+      return fail(
+        502,
+        '上游图片 URL 主机不在允许范围（默认仅允许同上游主机，可用 PF_CLOUD_DOWNLOAD_HOSTS 配置可信 host）',
+      )
     }
     let downloadRes
     try {
@@ -470,6 +485,28 @@ export function createCloudBridgeServer(overrides = {}) {
           json(res, 409, conflictBody)
           return
         }
+        // LR-19 / DEV-04：刚发生 504 超时的幂等键在冷却期（≥max(30s, timeoutMs)）内拒绝同键重发新上游 POST，
+        // 返回非重试 409 避免「上一次可能已在上游计费生成」被盲重试放大成多笔订单；过期守卫顺手清理
+        const guard = timeoutGuards.get(key)
+        if (guard && Date.now() >= guard.until) {
+          timeoutGuards.delete(key)
+        } else if (guard) {
+          if (guard.fp !== fp) {
+            json(res, 409, conflictBody)
+          } else {
+            json(
+              res,
+              409,
+              {
+                ok: false,
+                error:
+                  '该幂等键的上一次生成刚在桥接超时中止，上游可能仍在生成或计费；为防止重复扣费已拦截短时间重发，请稍后确认再手动重试',
+              },
+              { 'retry-after': String(Math.max(1, Math.ceil((guard.until - Date.now()) / 1000))) },
+            )
+          }
+          return
+        }
         // 在创建任务/控制器前快速检查容量：429 早退不登记任何控制器或监听器，零泄漏（M-008）；
         // 已在等待同 key 任务的请求复用既有任务不占新并发槽。
         if (!existingShared && active >= config.maxConcurrent) {
@@ -492,7 +529,12 @@ export function createCloudBridgeServer(overrides = {}) {
           }
           active++
           try {
-            return await generateUpstream(body, taskSignal)
+            const r = await generateUpstream(body, taskSignal, key)
+            // 在结果落定前同步登记守卫，保证客户端收到 504 时守卫已生效（无并发缝隙）
+            if (r.status === 504) {
+              timeoutGuards.set(key, { fp, until: Date.now() + Math.max(30_000, config.timeoutMs) })
+            }
+            return r
           } finally {
             active--
           }
@@ -542,6 +584,9 @@ export function createCloudBridgeServer(overrides = {}) {
         cacheBytes -= entry.bytes
         removed = true
       }
+    }
+    for (const [key, guard] of timeoutGuards) {
+      if (now >= guard.until) timeoutGuards.delete(key)
     }
     if (removed) persistCache()
   }, 60_000)

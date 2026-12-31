@@ -20,6 +20,7 @@ export {
 } from './persistence-core.ts'
 export type { SafetySettings, SafetyStatus, SnapTarget } from './persistence-core.ts'
 export {
+  countSnapshotLocalPromptDeletions,
   formatBytes,
   getSafetyStatus,
   listOpfsSnapshots,

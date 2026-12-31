@@ -262,6 +262,40 @@ describe('N95 Wave 2b：数据与同步一致性', () => {
     expect((await db.tombstones.toArray()).filter((t) => tombRawId(t) === 'pm_tomb').length).toBe(0)
   }, 20_000)
 
+  it('LR-24 配套：桌面凭据库清理先于本地库清空执行，凭据原生确认被拒时整体中止不半清库', async () => {
+    await clearAllData()
+    await seedIfEmpty(true)
+    expect(await db.prompts.count()).toBe(6)
+
+    // 用户在原生确认框点「否」→ vault clear 抛错 → clearAllData 必须拒绝且本地 6 条一行不丢
+    const declineClear = vi.fn(async () => {
+      throw new Error('已取消或拒绝清空凭据库')
+    })
+    await expect(
+      (clearAllData as (...args: unknown[]) => Promise<void>)({ useVault: true, clearVault: declineClear }),
+    ).rejects.toThrow('已取消或拒绝清空凭据库')
+    expect(declineClear).toHaveBeenCalledTimes(1)
+    expect(await db.prompts.count()).toBe(6)
+
+    // 原生确认通过 → 凭据清理发生在本地表清空前，随后本地库清空且保留防重播标记
+    let countAtVaultClear = -1
+    const okClear = vi.fn(async () => {
+      countAtVaultClear = await db.prompts.count()
+    })
+    await (clearAllData as (...args: unknown[]) => Promise<void>)({ useVault: true, clearVault: okClear })
+    expect(okClear).toHaveBeenCalledTimes(1)
+    expect(countAtVaultClear).toBe(6)
+    expect(await db.prompts.count()).toBe(0)
+    expect(await db.settings.get('onboarding:seeded')).toBeDefined()
+
+    // 非 vault 环境（useVault=false）不调用凭据清理但仍正常清空本地库
+    await seedIfEmpty(true)
+    const browserClear = vi.fn(async () => {})
+    await (clearAllData as (...args: unknown[]) => Promise<void>)({ useVault: false, clearVault: browserClear })
+    expect(browserClear).not.toHaveBeenCalled()
+    expect(await db.prompts.count()).toBe(0)
+  })
+
   it('PM-10: 清空数据后不再自动重播示例，手动「载入示例」在非空库可补齐缺失示例且不重复', async () => {
     const first = await seedIfEmpty()
     expect(first).toBe(true)

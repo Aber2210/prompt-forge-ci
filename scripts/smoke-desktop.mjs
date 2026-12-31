@@ -447,9 +447,18 @@ async function main() {
       const passId = 'e2e:passphrase'
       const saltB64 = 'AAECAwQFBgcICQoLDA0ODw=='
       const pset = await invoke('pf_vault_set', { id: passId, value: 'pf-e2e-pass', mode: 'passphrase', origin: 'local' })
-      const sig = await invoke('pf_vault_hmac_sha256', { id: passId, saltB64, payload: 'pf-e2e' })
-      const ok = await invoke('pf_vault_verify_hmac', { id: passId, saltB64, payload: 'pf-e2e', sigB64: sig })
-      const bad = await invoke('pf_vault_verify_hmac', { id: passId, saltB64, payload: 'pf-e2e-tampered', sigB64: sig })
+      // LR-24：签名命令只接受同步/备份包结构 JSON；篡改负对照用合法包改内容确保测的是 HMAC 不匹配而非结构拒绝
+      const signPayload = '{"format":"prompt-forge-sync","version":2,"prompts":[{"id":"p1","content":"a"}]}'
+      const tamperPayload = '{"format":"prompt-forge-sync","version":2,"prompts":[{"id":"p1","content":"b"}]}'
+      const sig = await invoke('pf_vault_hmac_sha256', { id: passId, saltB64, payload: signPayload })
+      const ok = await invoke('pf_vault_verify_hmac', { id: passId, saltB64, payload: signPayload, sigB64: sig })
+      const bad = await invoke('pf_vault_verify_hmac', { id: passId, saltB64, payload: tamperPayload, sigB64: sig })
+      let oracleRejected = false
+      try {
+        await invoke('pf_vault_hmac_sha256', { id: passId, saltB64, payload: 'pf-e2e' })
+      } catch {
+        oracleRejected = true
+      }
 
       let unprotectedGone = false
       try {
@@ -467,7 +476,7 @@ async function main() {
       await invoke('pf_vault_delete', { id })
       await invoke('pf_vault_delete', { id: passId })
       const after = await invoke('pf_vault_status', { id })
-      return { set, status, missing, pset, sig, ok, bad, unprotectedGone, protectGone, after }
+      return { set, status, missing, pset, sig, ok, bad, oracleRejected, unprotectedGone, protectGone, after }
     `)
   } catch (e) {
     vaultErr = String(e?.message ?? e)
@@ -488,14 +497,22 @@ async function main() {
     vaultErr || `status=${JSON.stringify(vault?.status ?? null)} missing=${JSON.stringify(vault?.missing ?? 'ERR')}`,
   )
   check(
-    'vault 同步口令条目（local 绑定）可签名/验签且篡改被拒',
+    'vault 同步口令条目（local 绑定）可签名/验签且篡改与非包结构载荷被拒',
     vault?.pset?.mode === 'passphrase' &&
       vault?.pset?.origin === 'local' &&
       typeof vault?.sig === 'string' &&
       /^[A-Za-z0-9+/]+=*$/.test(vault.sig) &&
       vault?.ok === true &&
-      vault?.bad === false,
-    vaultErr || JSON.stringify({ pset: vault?.pset ?? null, sig: vault?.sig ?? null, ok: vault?.ok, bad: vault?.bad }),
+      vault?.bad === false &&
+      vault?.oracleRejected === true,
+    vaultErr ||
+      JSON.stringify({
+        pset: vault?.pset ?? null,
+        sig: vault?.sig ?? null,
+        ok: vault?.ok,
+        bad: vault?.bad,
+        oracleRejected: vault?.oracleRejected,
+      }),
   )
   check(
     'pf_unprotect 已从 IPC 移除（调用被拒绝）',

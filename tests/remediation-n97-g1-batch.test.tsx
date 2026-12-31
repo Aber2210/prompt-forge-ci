@@ -15,7 +15,17 @@ import type { Prompt } from '../src/lib/types.ts'
 
 const ctl = vi.hoisted(() => ({
   webdavCfg: null as null | Record<string, unknown>,
+  syncNowMock: vi.fn(),
 }))
+
+vi.mock('../src/lib/sync.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/lib/sync.ts')>()
+  return {
+    ...actual,
+    syncNow: (...args: unknown[]) => ctl.syncNowMock(...args),
+    saveWebdavConfig: async (c: unknown) => c,
+  }
+})
 
 vi.mock('../src/lib/markdown.ts', () => ({ renderMarkdown: async (s: string) => `<p>${s}</p>` }))
 
@@ -245,6 +255,106 @@ describe('N97 G1 安全与一致性收敛', () => {
       { timeout: 5000 },
     )
   }, 15_000)
+
+  it('PM-16 残余: 同步结束后 WebdavPanel 立即按落盘留档刷新列表与角标，不回退成当次部分明细或空数组', async () => {
+    const mkCf = (id: string, label: string) => ({
+      id,
+      kind: 'prompt',
+      label,
+      localText: '本地 ' + label,
+      remoteText: '远端 ' + label,
+      localEntity: mkPrompt(id, { title: label }),
+      remoteEntity: mkPrompt(id, { title: label + '_r' }),
+    })
+    const c1 = mkCf('pm_post_1', '留档冲突甲')
+    const c2 = mkCf('pm_post_2', '留档冲突乙')
+    const c3 = mkCf('pm_post_3', '留档冲突丙')
+    await setSetting('sync:conflicts', [c1, c2, c3])
+    useUI.setState({ conflictCount: 3 } as never)
+
+    render(<WebdavPanel />)
+    await waitFor(() => expect(screen.getByText('同分冲突 3 条')).toBeTruthy(), { timeout: 5000 })
+
+    // 场景 1：本次同步返回的明细只含 1 条（merge 单次 conflictItems 上限 20），但落盘留档有 3 条未解决
+    ctl.syncNowMock.mockReset()
+    ctl.syncNowMock.mockResolvedValueOnce({
+      direction: 'bidirectional',
+      stats: { pulled: 0, pushed: 0, deleted: 0, conflicts: 1, conflictItems: [c1] },
+      message: 'ok',
+    })
+    fireEvent.click(screen.getByRole('button', { name: /双向同步/ }))
+    await waitFor(() => expect(ctl.syncNowMock).toHaveBeenCalledTimes(1), { timeout: 5000 })
+    await waitFor(
+      () => {
+        expect(screen.getByText('同分冲突 3 条')).toBeTruthy()
+        expect(useUI.getState().conflictCount).toBe(3)
+      },
+      { timeout: 5000 },
+    )
+
+    // 场景 2：下一轮同步本次无新增冲突（conflictItems 为空），但落盘仍有 3 条未解决冲突，不能被清成空列表
+    ctl.syncNowMock.mockResolvedValueOnce({
+      direction: 'bidirectional',
+      stats: { pulled: 1, pushed: 0, deleted: 0, conflicts: 0, conflictItems: [] },
+      message: 'ok2',
+    })
+    fireEvent.click(screen.getByRole('button', { name: /双向同步/ }))
+    await waitFor(() => expect(ctl.syncNowMock).toHaveBeenCalledTimes(2), { timeout: 5000 })
+    await waitFor(
+      () => {
+        expect(screen.getByText('同分冲突 3 条')).toBeTruthy()
+        expect(useUI.getState().conflictCount).toBe(3)
+      },
+      { timeout: 5000 },
+    )
+  }, 20_000)
+
+  it('DEV-16/LR-17 残余: MCP callTool 按 inputSchema 做运行时类型校验（拒绝非字符串参数与对象值变量）', () => {
+    const serverUrl = new URL(`file:///${(process.cwd() + '/tools/promptforge-mcp/server.mjs').replace(/\\/g, '/')}`)
+      .href
+    const script = `
+      import { PromptIndex, callTool } from ${JSON.stringify(serverUrl)}
+      const idx = new PromptIndex([
+        { id: 'p1', title: '测试标题', content: '你好 {{name}}', type: 'text', tags: [], status: 'active', updatedAt: 2 },
+      ])
+      const run = (name, args) => {
+        const r = callTool(idx, name, args)
+        return { isError: r?.isError === true, text: String(r?.content?.[0]?.text ?? '') }
+      }
+      const out = {
+        validSearch: run('search_prompts', { query: '测试', limit: 100 }),
+        badQuery: run('search_prompts', { query: 123 }),
+        badTag: run('search_prompts', { tag: ['a'] }),
+        badLimit: run('search_prompts', { limit: 'abc' }),
+        badIncludeTrashed: run('search_prompts', { includeTrashed: 'yes' }),
+        validRender: run('render_prompt', { id: 'p1', values: { name: '小明' } }),
+        objectValue: run('render_prompt', { id: 'p1', values: { name: { a: 1 } } }),
+        arrayValue: run('render_prompt', { id: 'p1', values: { name: ['x'] } }),
+        nullValue: run('render_prompt', { id: 'p1', values: { name: null } }),
+        badIdNumber: run('get_prompt', { id: 123 }),
+      }
+      console.log('MCP_VALIDATE=' + JSON.stringify(out))
+    `
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+      cwd: process.cwd(),
+      encoding: 'utf-8',
+      timeout: 30_000,
+    })
+    const m = out.match(/MCP_VALIDATE=(\{.*\})/)
+    expect(m).toBeTruthy()
+    const d = JSON.parse(m![1]) as Record<string, { isError: boolean; text: string }>
+    expect(d.validSearch.isError).toBe(false)
+    expect(d.badQuery.isError).toBe(true)
+    expect(d.badTag.isError).toBe(true)
+    expect(d.badLimit.isError).toBe(true)
+    expect(d.badIncludeTrashed.isError).toBe(true)
+    expect(d.validRender.isError).toBe(false)
+    expect(d.validRender.text).toContain('你好 小明')
+    expect(d.objectValue.isError, '对象值不得渲染为 [object Object]').toBe(true)
+    expect(d.arrayValue.isError).toBe(true)
+    expect(d.nullValue.isError).toBe(true)
+    expect(d.badIdNumber.isError).toBe(true)
+  }, 30_000)
 
   it('DEV-16: MCP search_prompts 默认排除回收站（可显式开启）且摘要带 status，stdio 超长行被截断丢弃不撑爆缓冲', () => {
     const serverUrl = new URL(`file:///${(process.cwd() + '/tools/promptforge-mcp/server.mjs').replace(/\\/g, '/')}`)

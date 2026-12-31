@@ -131,4 +131,161 @@ describe('QA-08 Dexie 真实低版本 upgrade 路径', () => {
     expect((await db.groups.get('grp_keep'))?.name).toBe('保留分组')
     expect(await db.prompts.count()).toBe(2)
   }, 30_000)
+
+  for (const fromVersion of [1, 3, 4, 5] as const) {
+    it(`QA-08/LR-34：从 Dexie v${fromVersion} 旧库真实升级到 v6，表补齐/哈希重算/迁移与数据保留正确`, async () => {
+      if (db.isOpen()) db.close()
+      await deleteDb('prompt-forge')
+
+      const legacy = new Dexie('prompt-forge')
+      legacy.version(1).stores({
+        prompts:
+          'id, title, type, groupId, sourceId, status, favorite, pinned, updatedAt, createdAt, usageCount, *tags, contentHash, remoteId',
+        groups: 'id, name, parentId, order, sourceId',
+        tags: 'id, name',
+        sources: 'id, name, url, enabled',
+        versions: 'id, promptId, createdAt, [promptId+version]',
+        settings: 'key',
+      })
+      if (fromVersion >= 2) {
+        legacy.version(2).stores({ tombstones: 'id, kind, deletedAt' })
+      }
+      if (fromVersion >= 3) {
+        legacy.version(3).stores({})
+      }
+      if (fromVersion >= 4) {
+        legacy.version(4).stores({
+          projects: 'id, title, status, updatedAt, createdAt, legacyPromptId',
+          shots: 'id, projectId, order, status, [projectId+order]',
+          assets: 'id, projectId, shotId, kind, createdAt',
+          runs: 'id, projectId, shotId, status, startedAt',
+        })
+      }
+      if (fromVersion >= 5) {
+        legacy.version(5).stores({
+          projectVersions: 'id, projectId, createdAt, [projectId+createdAt]',
+        })
+      }
+      await legacy.open()
+      expect(legacy.verno).toBe(fromVersion)
+
+      const promptId = `pm_from_v${fromVersion}`
+      await legacy.table('prompts').put({
+        id: promptId,
+        title: `来自 v${fromVersion} 的条目`,
+        content: 'legacy content ' + fromVersion,
+        negative: '模糊',
+        type: 'text',
+        tags: ['迁移'],
+        variables: [],
+        status: 'active',
+        favorite: 0,
+        pinned: 0,
+        usageCount: 2,
+        groupId: null,
+        sourceId: null,
+        contentHash: 'STALE_PRE_V3_HASH',
+        createdAt: 1000,
+        updatedAt: 1000,
+      })
+      if (fromVersion <= 3) {
+        await legacy.table('prompts').put({
+          id: 'pm_v_video_legacy',
+          title: 'v1-v3 内嵌视频',
+          content: '旧内嵌分镜',
+          type: 'video',
+          tags: [],
+          variables: [],
+          status: 'active',
+          favorite: 0,
+          pinned: 0,
+          usageCount: 0,
+          groupId: null,
+          sourceId: null,
+          contentHash: 'V_VIDEO_HASH',
+          createdAt: 2000,
+          updatedAt: 2000,
+          pipeline: {
+            kind: 'video',
+            logline: '梗概',
+            targetDurationSec: 10,
+            aspect: '16:9',
+            style: '电影感',
+            shots: [
+              {
+                id: 'sh_v1',
+                durationSec: 5,
+                camera: '特写',
+                action: '推',
+                dialogue: '',
+                prompt: '镜1',
+                status: 'draft',
+              },
+              {
+                id: 'sh_v2',
+                durationSec: 5,
+                camera: '全景',
+                action: '拉',
+                dialogue: '',
+                prompt: '镜2',
+                status: 'draft',
+              },
+            ],
+          },
+        })
+      } else {
+        await legacy.table('projects').put({
+          id: `prj_v${fromVersion}`,
+          title: `v${fromVersion} 既有项目`,
+          logline: '',
+          targetDurationSec: 10,
+          aspect: '16:9',
+          style: '',
+          status: 'draft',
+          createdAt: 1000,
+          updatedAt: 1000,
+        })
+      }
+      legacy.close()
+
+      await db.open()
+      expect(db.verno).toBe(6)
+      expect(db.isOpen()).toBe(true)
+
+      const p = await db.prompts.get(promptId)
+      expect(p).toBeDefined()
+      expect(p!.content).toBe('legacy content ' + fromVersion)
+      if (fromVersion < 3) {
+        expect(p!.contentHash).not.toBe('STALE_PRE_V3_HASH')
+        expect(p!.contentHash).toBe(promptHashOf(p!))
+        expect(await db.tombstones.count()).toBe(0)
+      } else if (fromVersion === 3) {
+        // 从 v3 升到 v6 时，v3 upgrade 不再重跑（v3 内已完成哈希），行哈希保持原值但数据不丢
+        expect(await db.tombstones.count()).toBe(0)
+      }
+
+      if (fromVersion <= 3) {
+        const proj = await db.projects.where('legacyPromptId').equals('pm_v_video_legacy').first()
+        expect(proj, 'v4 upgrade 应在升级到 v6 链上执行内嵌视频迁移').toBeDefined()
+        expect(await db.shots.where('projectId').equals(proj!.id).count()).toBe(2)
+      } else {
+        expect((await db.projects.get(`prj_v${fromVersion}`))?.title).toBe(`v${fromVersion} 既有项目`)
+      }
+
+      // v5 projectVersions 与 v6 plans 表在目标 v6 上真实可读写
+      expect(await db.projectVersions.count()).toBe(0)
+      expect(await db.plans.count()).toBe(0)
+      await db.plans.put({
+        id: `plan_v${fromVersion}`,
+        projectId: `prj_chk_${fromVersion}`,
+        goal: 'check',
+        status: 'draft',
+        steps: [],
+        createdAt: 1,
+        updatedAt: 1,
+      } as never)
+      expect(await db.plans.count()).toBe(1)
+      await db.plans.clear()
+    }, 30_000)
+  }
 })

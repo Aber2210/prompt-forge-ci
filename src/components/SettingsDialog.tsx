@@ -479,7 +479,11 @@ export function SettingsDialog({
                   variant="danger"
                   onClick={() =>
                     confirm(t('settings.clear.confirm'), () => {
-                      void clearAllData().then(() => toast(t('settings.clear.done')))
+                      void clearAllData()
+                        .then(() => toast(t('settings.clear.done')))
+                        .catch((e: unknown) =>
+                          toast(e instanceof Error && e.message ? e.message : t('common.saveFailed'), 'error'),
+                        )
                       onClose()
                     })
                   }

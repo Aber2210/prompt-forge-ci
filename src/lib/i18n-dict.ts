@@ -667,7 +667,7 @@ export const zh = {
   'safety.samples.confirm': '将删除 {count} 条带「示例」标签的提示词（写入墓碑，其他设备同步后也会删除）。确定？',
   'safety.samples.removed': '已移除 {removed} 条示例',
   'safety.restore.confirm':
-    '用「{label}」整库覆盖恢复（提示词、分组、标签、源与项目/镜头）？注意：快照后新增的本地条目会被删除、本地删除墓碑会被回滚，版本历史、运行记录与 OPFS 图片/视频文件不随快照恢复，此操作不可撤销。建议恢复前先导出 JSON 备份。',
+    '用「{label}」整库覆盖恢复（提示词、分组、标签、源与项目/镜头）？预计永久删除快照之外的本地提示词 {count} 条。注意：快照后新增的本地条目会被删除、本地删除墓碑会被回滚，版本历史、运行记录与 OPFS 图片/视频文件不随快照恢复，此操作不可撤销。建议恢复前先导出 JSON 备份。',
   'safety.restore.failed': '恢复失败',
   'safety.restore.done': '已恢复 {imported} 条提示词',
   'safety.restore.doneWithVersions': '已恢复 {imported} 条提示词、{versions} 条版本',
@@ -1191,7 +1191,7 @@ export const zh = {
   'studio.project.deletedToast': '项目已删除',
   'studio.provider.title': '生成服务',
   'beta.studioBanner':
-    '实验性参考实现（Beta）：云图像/视频与 LLM 规划接口未经真实厂商计费实测；Node 桥接与 ffmpeg 不随安装包分发需自备；镜头中的变量占位符不会自动替换，界面 $ 预算仅累加本地自报 cost（非厂商真实账单），运行记录、资产元数据与计划进度不随同步与快照备份。',
+    '实验性参考实现（Beta）：云图像/视频与 LLM 规划接口未经真实厂商计费实测；AI 分镜规划会把 Brief、一致性锚点与镜头摘要发往你配置的 LLM 服务（默认 OpenAI）；Node 桥接与 ffmpeg 不随安装包分发需自备；镜头中的变量占位符不会自动替换，界面 $ 预算仅累加本地自报 cost（非厂商真实账单），运行记录、资产元数据与计划进度不随同步与快照备份。',
   'studio.provider.testing': '检查中…',
   'studio.provider.invalidEndpoint': '请先填写合法的服务端点地址再测试令牌',
   'studio.provider.serviceFailed': '服务返回失败',
@@ -2336,7 +2336,7 @@ export const en: Record<I18nKey, string> = {
     'Delete {count} prompts tagged "示例" (Sample)? Tombstones are written, so other devices will delete them after syncing. Continue?',
   'safety.samples.removed': 'Removed {removed} samples',
   'safety.restore.confirm':
-    'Restore by overwriting all current data with "{label}" (prompts, groups, tags, sources, projects/shots)? Warning: items added locally after this snapshot will be deleted, local deletion tombstones will be rolled back, and version history, run records and OPFS media files are NOT restored. This cannot be undone. Export a JSON backup first.',
+    'Restore by overwriting all current data with "{label}" (prompts, groups, tags, sources, projects/shots)? Estimated local prompts outside this snapshot to be permanently deleted: {count}. Warning: items added locally after this snapshot will be deleted, local deletion tombstones will be rolled back, and version history, run records and OPFS media files are NOT restored. This cannot be undone. Export a JSON backup first.',
   'safety.restore.failed': 'Restore failed',
   'safety.restore.done': 'Restored {imported} prompts',
   'safety.restore.doneWithVersions': 'Restored {imported} prompts and {versions} versions',
@@ -2882,7 +2882,7 @@ export const en: Record<I18nKey, string> = {
   'studio.project.deletedToast': 'Project deleted',
   'studio.provider.title': 'Generation services',
   'beta.studioBanner':
-    'Experimental reference implementation (Beta): cloud image/video and LLM planning endpoints have not been verified against real vendor billing; Node bridges and ffmpeg are not bundled and must be self-provided; variable placeholders in shots are not auto-substituted; the $ budget only sums locally reported cost (not actual vendor bills), and runs, asset records and plans are not included in sync or snapshots.',
+    'Experimental reference implementation (Beta): cloud image/video and LLM planning endpoints have not been verified against real vendor billing; AI storyboard planning sends your brief, consistency anchors and shot summaries to your configured LLM service (default OpenAI); Node bridges and ffmpeg are not bundled and must be self-provided; variable placeholders in shots are not auto-substituted; the $ budget only sums locally reported cost (not actual vendor bills), and runs, asset records and plans are not included in sync or snapshots.',
   'studio.provider.testing': 'Checking…',
   'studio.provider.invalidEndpoint': 'Fill in a valid service endpoint before testing the token',
   'studio.provider.serviceFailed': 'Service returned failure',

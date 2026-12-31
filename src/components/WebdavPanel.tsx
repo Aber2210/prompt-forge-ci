@@ -193,8 +193,11 @@ export function WebdavPanel() {
       setOpenConflict(null)
       try {
         const c = await saveWebdavConfig(cfg)
-        const report = await syncNow(dir === 'bi' ? 'bidirectional' : dir === 'push' ? 'push' : 'pull')
-        setConflicts(report.stats.conflictItems ?? [])
+        await syncNow(dir === 'bi' ? 'bidirectional' : dir === 'push' ? 'push' : 'pull')
+        // PM-16：同步结束后统一以落盘留档为准刷新列表并同步顶栏角标，不回退成当次 ≤20 条明细或空列表
+        const nextConflicts = await loadConflicts()
+        setConflicts(nextConflicts)
+        useUI.getState().setConflictCount(nextConflicts.length)
         await refreshRemote(c)
         await refreshBackups(c)
         toast(t('webdav.toast.syncDone'))

@@ -106,7 +106,12 @@ export async function importBundle(json: string): Promise<BackupImportResult> {
   return stats
 }
 
-export async function clearAllData() {
+export async function clearAllData(vaultDeps?: { useVault: boolean; clearVault: () => Promise<void> }): Promise<void> {
+  // LR-24：桌面凭据库清理放在本地表清空之前。默认走 vaultClear（非 vault 环境内部直接返回不抛错）；
+  // 原生确认被拒或凭据清理失败时直接抛出中止，绝不出现「本地库已清空但凭据仍在」或半清空。
+  if (!vaultDeps || vaultDeps.useVault) {
+    await (vaultDeps ? vaultDeps.clearVault() : vaultClear())
+  }
   // 全部表清空放进单个事务：中途失败（配额/权限）整体回滚，不会留下半清空的库
   await db.transaction(
     'rw',
@@ -148,12 +153,7 @@ export async function clearAllData() {
   )
   // 资产文件在 OPFS：只清表会留下无引用的媒体，必须在事务提交后删除
   await clearAssetStore()
-  // 桌面安全凭据库（WebDAV 密码/自定义请求头）也要一并清空，否则「清空全部数据」后仍残留可用凭据
-  try {
-    await vaultClear()
-  } catch {
-    /* 凭据库不可达时不阻断主清理流程；下次保存会覆盖对应条目 */
-  }
+  // 安全凭据库已在事务前清空（见函数开头 LR-24 顺序保证）
   // 同步模块缓存的凭据/配置也要失效，否则清空后仍能用旧凭据同步
   invalidateWebdavConfigCache()
   // 浏览器/非 Windows 桌面：LLM API Key 只存在会话内存，也要一并清除

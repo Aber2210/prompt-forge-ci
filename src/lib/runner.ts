@@ -159,8 +159,10 @@ async function postJson(cfg: StudioProvider, req: GenerationRequest, signal: Abo
   }
   if (!res.ok) {
     const retryAfterMs = res.status === 429 ? parseRetryAfterMs(res.headers.get('retry-after')) : undefined
+    // LR-19 / DEV-04：504 网关超时说明上次 POST 可能已在上游提交并计费，绝不自动整请求重发（502/429 保持原重试契约）
+    const retryable = res.status === 504 ? false : isRetryableStatus(res.status)
     throw new GenerationError(`生成服务返回 ${res.status}：${text.slice(0, 300)}`, {
-      retryable: isRetryableStatus(res.status),
+      retryable,
       status: res.status,
       retryAfterMs,
     })
@@ -311,7 +313,11 @@ export async function callProvider(
       // 记住最近一次 pending 的取消端点（仅 http(s)，已由 parseGenerationReply 校验）
       pendingCancelUrl = reply.cancelUrl
       const statusUrl = reply.statusUrl
-      if (Date.now() > deadline) throw new Error('生成超时（排队未完成）')
+      if (Date.now() > deadline)
+        throw new GenerationError('生成超时（排队未完成），任务可能已提交上游，请确认后手动重试', {
+          retryable: false,
+          status: 504,
+        })
       let waitMs = reply.pollMs
       let retryAfterCount = 0
       for (;;) {
@@ -367,7 +373,11 @@ export async function callProvider(
     if (signal?.aborted || e instanceof GenerationCanceledError) throw await canceled()
     if (e instanceof GenerationError) throw e
     if ((e as Error)?.name === 'AbortError') {
-      throw new GenerationError(`生成超时（>${Math.round(cfg.timeoutMs / 1000)}s）`, { retryable: true })
+      // LR-19 / DEV-04：计时器超时中止时任务可能已在上游执行/计费，默认不自动整请求重发 POST
+      throw new GenerationError(
+        `生成超时（>${Math.round(cfg.timeoutMs / 1000)}s），任务可能已提交上游计费，请确认后手动重试`,
+        { retryable: false, status: 504 },
+      )
     }
     throw new GenerationError(`网络请求失败：${(e as Error).message}`, { retryable: true })
   } finally {

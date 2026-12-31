@@ -136,3 +136,121 @@ describe('备份包统一恢复管线（D-03）', () => {
     ).rejects.toThrow()
   })
 })
+
+describe('QA-09 / LR-34 v1/v2 独立备份夹具与 projects 缺省保留语义', () => {
+  const legacyPrompt = (id: string, title: string, updatedAt = 1000) => ({
+    id,
+    title,
+    content: `内容 ${title}`,
+    type: 'text',
+    tags: [],
+    variables: [],
+    status: 'active',
+    favorite: 0,
+    pinned: 0,
+    usageCount: 0,
+    groupId: null,
+    sourceId: null,
+    contentHash: 'h_' + id,
+    createdAt: 1000,
+    updatedAt,
+  })
+
+  const seedLocalProject = async (projectId: string, shotId: string) => {
+    const { db } = await import('../src/lib/db.ts')
+    await db.projects.put({
+      id: projectId,
+      title: '本地既有项目_' + projectId,
+      logline: '',
+      targetDurationSec: 30,
+      aspect: '16:9',
+      style: '',
+      status: 'draft',
+      createdAt: 1000,
+      updatedAt: 1000,
+    })
+    await db.shots.put({
+      id: shotId,
+      projectId,
+      order: 0,
+      durationSec: 5,
+      camera: '',
+      action: '',
+      prompt: '本地镜头',
+      status: 'draft',
+      createdAt: 1000,
+      updatedAt: 1000,
+    })
+  }
+
+  it('v1 独立夹具（无 projects 字段）还原合并新增提示词且完整保留本地既有项目/镜头', async () => {
+    const { db } = await import('../src/lib/db.ts')
+    const { importBundle } = await import('../src/lib/backup-actions.ts')
+    await clearAllTables()
+    await seedLocalProject('prj_v1_keep', 'shot_v1_keep')
+    await db.prompts.put(legacyPrompt('pm_v1_local', '本地原有提示词') as never)
+
+    const v1Bundle = {
+      format: 'prompt-forge',
+      version: 1,
+      deviceId: 'legacy-v1-device',
+      deviceName: '旧版设备',
+      updatedAt: 2000,
+      prompts: [legacyPrompt('pm_v1_imported', 'v1 导入条目', 1500)],
+      groups: [],
+      tags: [],
+      sources: [],
+      tombstones: [],
+    }
+    const json = JSON.stringify(v1Bundle)
+    expect(JSON.parse(json)).not.toHaveProperty('projects')
+
+    await importBundle(json)
+    expect(await db.prompts.get('pm_v1_imported')).toBeDefined()
+    expect(await db.prompts.get('pm_v1_local')).toBeDefined()
+    expect((await db.projects.get('prj_v1_keep'))?.title).toBe('本地既有项目_prj_v1_keep')
+    expect(await db.shots.where('projectId').equals('prj_v1_keep').count()).toBe(1)
+  })
+
+  it('v2 独立夹具省略 projects 字段时，合并导入与 authoritative 整库还原均保留本地项目', async () => {
+    const { db } = await import('../src/lib/db.ts')
+    const { importBundle } = await import('../src/lib/backup-actions.ts')
+    const { parseSyncBundleDetailed } = await import('../src/lib/sync-parse.ts')
+    const { applyBundle } = await import('../src/lib/sync-apply.ts')
+    await clearAllTables()
+    await seedLocalProject('prj_v2_keep', 'shot_v2_keep')
+
+    const v2Obj: Record<string, unknown> = {
+      format: 'prompt-forge',
+      version: 2,
+      deviceId: 'legacy-v2-device',
+      deviceName: 'v2 设备',
+      updatedAt: 2000,
+      prompts: [legacyPrompt('pm_v2_in', 'v2 条目', 1500)],
+      groups: [],
+      tags: [],
+      sources: [],
+    }
+    const json = JSON.stringify(v2Obj)
+    const parsed = parseSyncBundleDetailed(json)
+    expect(parsed.bundle.projects).toBeUndefined()
+
+    await importBundle(json)
+    expect(await db.projects.get('prj_v2_keep')).toBeDefined()
+    expect(await db.shots.where('projectId').equals('prj_v2_keep').count()).toBe(1)
+
+    // authoritative 整库还原同样不得把「字段未知」当成空数组清空项目
+    await applyBundle(parsed.bundle, 0, true)
+    expect(await db.projects.get('prj_v2_keep')).toBeDefined()
+    expect(await db.shots.where('projectId').equals('prj_v2_keep').count()).toBe(1)
+    expect(await db.prompts.get('pm_v2_in')).toBeDefined()
+  })
+
+  it('备份恢复入口 previewBundle/importBundle 明确拒绝 version=99 等不支持版本', async () => {
+    const { previewBundle, importBundle } = await import('../src/lib/backup-actions.ts')
+    await clearAllTables()
+    const bad = JSON.stringify({ format: 'prompt-forge', version: 99, prompts: [], groups: [], tags: [], sources: [] })
+    await expect(previewBundle(bad)).rejects.toThrow()
+    await expect(importBundle(bad)).rejects.toThrow()
+  })
+})

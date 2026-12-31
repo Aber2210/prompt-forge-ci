@@ -293,6 +293,18 @@ async function takeSnapshotNow(force: boolean): Promise<SnapshotResult> {
   return { ok: true, target, bytes, at }
 }
 
+/**
+ * LR-06：恢复快照 dry-run 预览——按与 applyBundle(bundle, 0, true) 中 rowsToDelete(lp, keep, 0) 完全相同的
+ * 谓词（快照 prompt id 集合之外的本地行）预估将永久删除的本地提示词条数；解析失败原样抛错供 UI 提示。
+ */
+export async function countSnapshotLocalPromptDeletions(json: string): Promise<number> {
+  const { bundle } = await parseBackupSmart(json)
+  await db.open()
+  const localPrompts = await db.prompts.toArray()
+  const keep = new Set(bundle.prompts.map((p) => p.id))
+  return localPrompts.filter((p) => !keep.has(p.id)).length
+}
+
 /** 从本地镜像文件 / OPFS 快照恢复（会覆盖当前数据）；与快照写入共用串行队列 */
 export function restoreSnapshot(
   json: string,

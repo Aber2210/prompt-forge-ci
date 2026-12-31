@@ -131,6 +131,82 @@ describe('N96 Wave 3 默认项与披露收敛 + QA-09 版本守卫', () => {
     expect(screen.getByTestId('mock-workspace')).toBeTruthy()
   })
 
+  it('LR-12: beta.studioBanner 完整披露 AI 分镜规划外发 Brief/锚点/镜头摘要及变量/预算/同步边界', () => {
+    const zh = translate('zh', 'beta.studioBanner')
+    const en = translate('en', 'beta.studioBanner')
+    expect(zh).toContain('LLM')
+    expect(zh).toContain('Brief')
+    expect(zh).toContain('锚点')
+    expect(zh).toContain('发往')
+    expect(zh).toContain('变量')
+    expect(zh).toContain('$')
+    expect(en).toContain('LLM')
+    expect(en.toLowerCase()).toContain('brief')
+    expect(en.toLowerCase()).toContain('anchor')
+    expect(en.toLowerCase()).toContain('llm service')
+  })
+
+  it('LR-06: 快照恢复确认弹窗 dry-run 显示将永久删除的本地提示词精确条数 N', async () => {
+    const { db } = await import('../src/lib/db.ts')
+    const { useRestoreSnapshot } = await import('../src/components/safety/useRestoreSnapshot.ts')
+    await db.open()
+    const mk = (id: string): Prompt => ({ ...onePrompt, id, title: '标题_' + id, contentHash: 'h_' + id })
+    const localKeep = mk('pm_n110_keep')
+    const localDel1 = mk('pm_n110_del1')
+    const localDel2 = mk('pm_n110_del2')
+    await db.prompts.bulkPut([localKeep, localDel1, localDel2])
+
+    const snapshotJson = JSON.stringify({
+      format: 'prompt-forge-sync',
+      version: 2,
+      deviceId: 'dev_n110',
+      deviceName: '快照设备',
+      updatedAt: 1_700_000_000_000,
+      prompts: [{ ...localKeep, updatedAt: 1_000 }],
+      groups: [],
+      tags: [],
+      sources: [],
+      tombstones: [],
+    })
+
+    function Harness() {
+      const { restore, node } = useRestoreSnapshot({
+        onBusyChange: () => undefined,
+        onMsg: () => undefined,
+        onRefresh: () => undefined,
+      })
+      return (
+        <div>
+          <button onClick={() => restore(snapshotJson, '本地文件')}>开始恢复预览</button>
+          {node}
+        </div>
+      )
+    }
+
+    const view = render(<Harness />)
+    try {
+      fireEvent.click(screen.getByRole('button', { name: '开始恢复预览' }))
+      const msgEl = await screen.findByText(
+        (content, el) =>
+          !!el &&
+          el.tagName === 'DIV' &&
+          content.startsWith('用「') &&
+          content.includes('本地文件') &&
+          content.includes('OPFS'),
+        {},
+      )
+      expect(msgEl.textContent).toContain('2 条')
+      expect(msgEl.textContent).not.toContain('3 条')
+      expect(msgEl.textContent).toContain('墓碑')
+      fireEvent.click(screen.getByRole('button', { name: /取消|Cancel/ }))
+      // 未点确定不应执行恢复，本地 3 条提示词仍在
+      expect(await db.prompts.count()).toBe(3)
+    } finally {
+      view.unmount()
+      await db.prompts.bulkDelete(['pm_n110_keep', 'pm_n110_del1', 'pm_n110_del2'])
+    }
+  })
+
   it('G0-SCOPE: 快照恢复确认文案明确披露删快照后新增、回滚墓碑与不恢复 OPFS/版本/运行记录', () => {
     const zh = translate('zh', 'safety.restore.confirm', { label: '本地文件' })
     const en = translate('en', 'safety.restore.confirm', { label: 'mirror.json' })

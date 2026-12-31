@@ -251,3 +251,58 @@ describe('M-076 完整熵 run id 与 M-077 inFlight 释放保护', () => {
     expect(httpFetchMock).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('N110 LR-19 / DEV-04 runner 504 与超时不再整请求重复 POST', () => {
+  it('桥接返回 504 时 runShot 只发 1 次上游 POST、attempts=1 并写 1 条 failed run', async () => {
+    httpFetchMock.mockImplementation(async () => jsonRes(504, { ok: false, error: '上游图像接口超时（>120s）' }))
+    const err = await runShot('p1', 's1', 'keyframe').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(Error)
+    expect((err as Error).message).toContain('生成服务返回 504')
+    const endpointCalls = httpFetchMock.mock.calls.filter((c) => String(c[0]) === ENDPOINT)
+    expect(endpointCalls.length).toBe(1)
+    const failedRuns = (await db.runs.toArray()).filter((r) => r.status === 'failed')
+    expect(failedRuns.length).toBe(1)
+    expect(failedRuns[0].attempts).toBe(1)
+  }, 20_000)
+
+  it('桥接 502 上游故障仍按既有契约可重试（M-006 回归对照：达到 MAX_ATTEMPTS=3 次尝试）', async () => {
+    httpFetchMock.mockImplementation(async () => jsonRes(502, { ok: false, error: 'upstream 500 mapped 502' }))
+    const err = await runShot('p1', 's1', 'keyframe').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(Error)
+    expect((err as Error).message).toContain('生成服务返回 502')
+    const endpointCalls = httpFetchMock.mock.calls.filter((c) => String(c[0]) === ENDPOINT)
+    expect(endpointCalls.length).toBe(3)
+    const failedRuns = (await db.runs.toArray()).filter((r) => r.status === 'failed')
+    expect(failedRuns.length).toBe(1)
+    expect(failedRuns[0].attempts).toBe(3)
+  }, 20_000)
+
+  it('客户端 cfg.timeoutMs 计时器中止在途请求时抛「可能已提交/计费」且 retryable=false（不自动整请求重发）', async () => {
+    const { callProvider } = await import('../src/lib/runner.ts')
+    httpFetchMock.mockImplementation(
+      (_input: string, init?: { signal?: AbortSignal }) =>
+        new Promise<Response>((_resolve, reject) => {
+          const sig = init?.signal
+          sig?.addEventListener('abort', () => {
+            const e = new Error('The operation was aborted due to timeout')
+            e.name = 'AbortError'
+            reject(e)
+          })
+        }),
+    )
+    const err = await callProvider({ ...providerState.cfg, timeoutMs: 80 }, {
+      format: 'prompt-forge-generation-request',
+      version: 1,
+      requestId: 'req_timeout_n110',
+      kind: 'keyframe',
+      project: { id: 'p1', title: 't', logline: '', style: '', aspect: '16:9' },
+      shot: { id: 's1', index: 1, durationSec: 5, camera: '', action: '', prompt: 'cat' },
+      assets: [],
+    } as never).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(Error)
+    expect((err as Error).name).toBe('GenerationError')
+    expect((err as Error).message).toContain('生成超时')
+    expect((err as { retryable?: boolean }).retryable).toBe(false)
+    expect(httpFetchMock).toHaveBeenCalledTimes(1)
+  }, 10_000)
+})

@@ -582,13 +582,44 @@ function toolError(message, extra = {}) {
 function readIdArg(args) {
   if (!isObject(args)) return ''
   const raw = args.id
-  return typeof raw === 'string' ? raw.trim() : typeof raw === 'number' && Number.isFinite(raw) ? String(raw) : ''
+  // inputSchema 声明 id: { type: 'string' }，严格拒绝数字/对象等隐式强转
+  return typeof raw === 'string' ? raw.trim() : ''
+}
+
+const SEARCH_STRING_KEYS = ['query', 'tag', 'type', 'group']
+
+/** 按 inputSchema 对 MCP tools/call 参数做基本运行时类型校验；返回错误文案或 null。 */
+function validateToolArgs(name, input) {
+  if (name === 'search_prompts') {
+    for (const key of SEARCH_STRING_KEYS) {
+      if (input[key] !== undefined && typeof input[key] !== 'string') return `参数 ${key} 必须是字符串`
+    }
+    if (input.includeTrashed !== undefined && typeof input.includeTrashed !== 'boolean') {
+      return '参数 includeTrashed 必须是布尔值'
+    }
+    // limit 的数值上下限仍沿用 index.search 的 clampLimit 语义（check-mcp 契约 limit:100 截断到 50），只拒绝非数值类型
+    if (input.limit !== undefined && (typeof input.limit !== 'number' || !Number.isFinite(input.limit))) {
+      return '参数 limit 必须是有限数值（integer）'
+    }
+  }
+  if (name === 'render_prompt' && input.values !== undefined && input.values !== null) {
+    if (!isObject(input.values)) return '参数 values 必须是对象（变量名 → 取值）'
+    // inputSchema additionalProperties.type = ['string', 'number', 'boolean']：拒绝对象/数组/null 渲染成 [object Object]
+    for (const [k, v] of Object.entries(input.values)) {
+      const ok = typeof v === 'string' || typeof v === 'boolean' || (typeof v === 'number' && Number.isFinite(v))
+      if (!ok) return `参数 values.${k} 的值必须是字符串、有限数值或布尔值`
+    }
+  }
+  return null
 }
 
 /** 执行工具（MCP tools/call 的 result 结构）。未知工具由 RPC 层处理。 */
 export function callTool(index, name, args) {
+  if (args !== undefined && !isObject(args)) return toolError('工具 arguments 必须是对象')
   const input = isObject(args) ? args : {}
   try {
+    const argError = validateToolArgs(name, input)
+    if (argError) return toolError(argError)
     if (name === 'search_prompts') {
       const payload = index.search({
         query: typeof input.query === 'string' ? input.query : '',
@@ -611,9 +642,6 @@ export function callTool(index, name, args) {
       const id = readIdArg(input)
       if (!id) return toolError('缺少必填参数 id（字符串）')
       const rawValues = input.values
-      if (rawValues !== undefined && rawValues !== null && !isObject(rawValues)) {
-        return toolError('参数 values 必须是对象（变量名 → 取值）')
-      }
       const rendered = index.render(id, rawValues ?? {})
       if (!rendered) return toolError(`未找到 id 为 "${id}" 的提示词`, { id })
       return toolSuccess(rendered)

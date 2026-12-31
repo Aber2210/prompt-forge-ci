@@ -168,6 +168,162 @@ async function postGenerate(base: string, body: unknown, key: string, token = 't
   return { status: res.status, headers: res.headers, body: json, text }
 }
 
+describe('N110 LR-19 / DEV-04 云图超时幂等与 LR-12 下载白名单', () => {
+  it('DEV-04/LR-19：上游挂起触发桥接 504 时透传稳定幂等键，同键超时冷却期内重试绝不重复 POST 上游', async () => {
+    const posts: { idem: string | string[] | undefined; prompt: string }[] = []
+    let hangAbortedCount = 0
+    const upstreamBase = await startMock((req, res) => {
+      void readReqBody(req).then((raw) => {
+        const body = JSON.parse(raw || '{}') as { prompt?: string }
+        const prompt = String(body.prompt || '')
+        posts.push({ idem: req.headers['idempotency-key'], prompt })
+        if (prompt.includes('HANG-TIMEOUT')) {
+          // res 的 close 且 writableEnded=false 才是上游连接在响应前被桥接中止（IncomingMessage close 在收完 body 后就会触发）
+          res.on('close', () => {
+            if (!res.writableEnded) hangAbortedCount++
+          })
+          return // 永不响应，等待桥接超时切断
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ data: [{ b64_json: PNG_B64 }] }))
+      })
+    })
+
+    const bridge = createCloudBridgeServer({
+      baseUrl: upstreamBase,
+      apiKey: 'sk-cloud-test-1234567890',
+      token: 'tok',
+      model: 'test-model',
+      timeoutMs: 350,
+      persist: false,
+      cacheTtlMs: 60_000,
+    }) as { server: http.Server; listen: (p?: number) => Promise<number>; close: () => Promise<void> }
+    cleanups.push(async () => {
+      bridge.server.closeAllConnections?.()
+      await bridge.close()
+    })
+    const port = await bridge.listen(0)
+    const base = `http://127.0.0.1:${port}`
+
+    const postImg = async (key: string, prompt: string) => {
+      const r = await fetch(`${base}/promptforge/generate`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: 'Bearer tok',
+          'idempotency-key': key,
+          connection: 'close',
+        },
+        body: JSON.stringify(baseBody('keyframe', prompt, key)),
+        signal: AbortSignal.timeout(8000),
+      })
+      const text = await r.text()
+      return { status: r.status, text }
+    }
+
+    const key = 'n110-dup-timeout-key'
+    const first = await postImg(key, 'HANG-TIMEOUT scene')
+    expect(first.status).toBe(504)
+    expect(posts.length).toBe(1)
+    // 上游必须收到稳定幂等键（ASCII header 安全）
+    expect(typeof posts[0].idem).toBe('string')
+    expect(String(posts[0].idem)).toMatch(/^[A-Za-z0-9._-]+$/)
+
+    // 模拟调用方超时后连续重试 3 次（同 key 同 body）：上游 POST 恒为 1，重试拿到非重试 409 而非新上游 POST
+    const retryStatuses: number[] = []
+    for (let i = 0; i < 3; i++) {
+      const r = await postImg(key, 'HANG-TIMEOUT scene')
+      retryStatuses.push(r.status)
+    }
+    expect(retryStatuses).toEqual([409, 409, 409])
+    expect(posts.length).toBe(1)
+    // 同 key 换 body 仍优先走既有 409 指纹冲突，不绕过内容校验
+    const diffBody = await postImg(key, 'different prompt')
+    expect(diffBody.status).toBe(409)
+    expect(posts.length).toBe(1)
+
+    // 新幂等键正常请求完全不受超时守卫影响
+    const fresh = await postImg('n110-fresh-key', 'a calm cat')
+    expect(fresh.status).toBe(200)
+    expect(posts.length).toBe(2)
+    const abortDeadline = Date.now() + 2000
+    while (hangAbortedCount < 1 && Date.now() < abortDeadline) await sleep(30)
+    expect(hangAbortedCount).toBeGreaterThanOrEqual(1)
+  }, 30_000)
+
+  it('DEV-12/LR-12：cloud-images 默认仍只下同 host；配置可信下载 host:port 白名单后允许异 host CDN 且不带鉴权头', async () => {
+    const { pathToFileURL } = await import('node:url')
+    const libHref = pathToFileURL(path.resolve(ROOT, 'bridge/cloud-images/lib.mjs')).href
+    const lib = (await import(/* @vite-ignore */ libHref)) as {
+      isAllowedDownloadUrl: (raw: string, base: string, extra?: string[] | string) => boolean
+    }
+    const baseApi = 'https://api.example.com/v1'
+    // 2 参数旧签名行为逐字不变
+    expect(lib.isAllowedDownloadUrl('https://api.example.com/a.png', baseApi)).toBe(true)
+    expect(lib.isAllowedDownloadUrl('https://cdn.example.com/a.png', baseApi)).toBe(false)
+    // 第 3 参数显式白名单（数组或逗号分隔字符串）按 host / host:port 精确匹配
+    expect(lib.isAllowedDownloadUrl('https://cdn.example.com/a.png', baseApi, ['cdn.example.com'])).toBe(true)
+    expect(lib.isAllowedDownloadUrl('https://cdn.example.com/a.png', baseApi, 'cdn.example.com')).toBe(true)
+    expect(lib.isAllowedDownloadUrl('https://cdn.example.com:8443/a.png', baseApi, ['cdn.example.com'])).toBe(false)
+    expect(lib.isAllowedDownloadUrl('https://other.example.com/a.png', baseApi, ['cdn.example.com'])).toBe(false)
+    expect(lib.isAllowedDownloadUrl('https://u:p@cdn.example.com/a.png', baseApi, ['cdn.example.com'])).toBe(false)
+    expect(lib.isAllowedDownloadUrl('ftp://cdn.example.com/a.png', baseApi, ['cdn.example.com'])).toBe(false)
+
+    const cdnAuthSeen: (string | undefined)[] = []
+    const cdnBase = await startMock((req, res) => {
+      cdnAuthSeen.push(req.headers.authorization)
+      res.writeHead(200, { 'content-type': 'image/png' })
+      res.end(PNG_BYTES)
+    })
+    const cdnPort = Number(new URL(cdnBase).port)
+    const upBase = await startMock((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ data: [{ url: `${cdnBase}/out.png` }] }))
+    })
+
+    const runBridge = async (downloadHosts?: string[]) => {
+      const b = createCloudBridgeServer({
+        baseUrl: upBase,
+        apiKey: 'sk-dl-test-123456',
+        token: 'tok',
+        timeoutMs: 5000,
+        persist: false,
+        ...(downloadHosts ? { downloadHosts } : {}),
+      }) as { server: http.Server; listen: (p?: number) => Promise<number>; close: () => Promise<void> }
+      cleanups.push(async () => {
+        b.server.closeAllConnections?.()
+        await b.close()
+      })
+      const p = await b.listen(0)
+      const r = await fetch(`http://127.0.0.1:${p}/promptforge/generate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer tok', connection: 'close' },
+        body: JSON.stringify(
+          baseBody('keyframe', 'cdn cat ' + (downloadHosts ? 'allow' : 'deny'), 'dl-' + (downloadHosts ? '1' : '2')),
+        ),
+        signal: AbortSignal.timeout(8000),
+      })
+      const j = (await r.json()) as { asset?: { dataUrl?: string }; error?: string }
+      return { status: r.status, body: j }
+    }
+
+    // 未配置白名单：异 host CDN 仍拒绝（默认 SSRF 防线不变）
+    const denied = await runBridge()
+    expect(denied.status).toBe(502)
+
+    // 配置错误端口仍拒绝（端口粒度精确）
+    const wrongPort = await runBridge([`127.0.0.1:${cdnPort + 1}`])
+    expect(wrongPort.status).toBe(502)
+
+    // 精确批准该 CDN host:port 后可下载，且下载请求不携带上游/桥接 Authorization
+    const allowed = await runBridge([`127.0.0.1:${cdnPort}`])
+    expect(allowed.status, JSON.stringify(allowed.body)).toBe(200)
+    expect(allowed.body.asset?.dataUrl || '').toMatch(/^data:image\/png;base64,/)
+    expect(cdnAuthSeen.length).toBeGreaterThan(0)
+    expect(cdnAuthSeen.every((h) => h === undefined)).toBe(true)
+  }, 30_000)
+})
+
 describe('DEV-11 三桥接幂等键请求体指纹一致（同 key 异 body 409）', () => {
   it('comfyui：已有任务与在途创建中同 key 不同 prompt 均返回 409，不串用旧任务', async () => {
     let promptCalls = 0
